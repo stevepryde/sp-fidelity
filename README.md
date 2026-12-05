@@ -53,10 +53,15 @@ Add the crates.io dependencies:
 
 ```toml
 [dependencies]
-sp-fidelity = "0.3.4"
-sp-fidelity-wgpu = "0.3.4"
+sp-fidelity = "0.3.5"
+sp-fidelity-wgpu = "0.3.5"
 wgpu = "30.0.1"
 ```
+
+0.3.5 fixes FSR3 `RectifyHistory` coupling chroma variance into linear-HDR luma
+(CONFORMANCE.md SDK-P39), preventing bright luminance spikes on tinted or
+achromatic dark surfaces beside thin HDR emitters. Existing integrations need
+no code changes.
 
 0.3.4 runs FSR2 and the FSR3 upscaler on devices without texture atomics, a
 browser's WebGPU among them: request
