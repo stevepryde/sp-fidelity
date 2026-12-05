@@ -16,8 +16,10 @@ produced entirely using AI coding agents, with a wgpu backend.
 Not affiliated with, endorsed by, or supported by AMD. Vendored C++/HLSL remains
 unchanged; the port's corrections of verified SDK bugs (FSR2's accumulate at the
 frame's edges, [SDK-P35](crates/sp-fidelity/CONFORMANCE.md#sdk-p35--fsr2-accumulate-border-taps-in-the-rectification-box),
-[SDK-P36](crates/sp-fidelity/CONFORMANCE.md#sdk-p36--fsr2-accumulate-writes-a-weightless-upsample-unnormalised)
-and [SDK-P37](crates/sp-fidelity/CONFORMANCE.md#sdk-p37--fsr2-accumulate-deringing-bounds-take-off-screen-taps))
+[SDK-P36](crates/sp-fidelity/CONFORMANCE.md#sdk-p36--fsr2-accumulate-writes-a-weightless-upsample-unnormalised),
+[SDK-P37](crates/sp-fidelity/CONFORMANCE.md#sdk-p37--fsr2-accumulate-deringing-bounds-take-off-screen-taps)
+and FSR3's `RectifyHistory` chroma-to-luma coupling in linear HDR,
+[SDK-P39](crates/sp-fidelity/CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory))
 and Rust-only frame-interpolation corrections and their limits are described
 in the [conformance record](crates/sp-fidelity/CONFORMANCE.md#sdk-p34--outgoing-stationary-geometry).
 

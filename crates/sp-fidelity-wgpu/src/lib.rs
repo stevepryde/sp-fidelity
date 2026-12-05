@@ -4500,6 +4500,265 @@ mod tests {
         true
     }
 
+    #[test]
+    fn fsr3_rectify_history_does_not_amplify_dark_tinted_surface_beside_hdr_strip() {
+        // Defect (SDK-P39): `RectifyHistory` (ffx_fsr3upscaler_accumulate.h:58-63)
+        // normalises `(history - boxCenter) / fScaledBoxVec` across all three
+        // YCoCg channels together in uncompressed linear HDR. On a stationary
+        // tinted dark surface (`[0.03, 0.05, 0.08]`) when a single horizontal
+        // render row hits a bright neutral HDR emitter (`[7.0, 7.0, 7.0]`) near
+        // the pixel's centre (Gaussian bright weight `p ≈ 0.833 > 0.793`), luma
+        // stays well inside `[-1, 1]` (`t_Y ≈ -0.44`) while chroma (`t_Co, t_Cg
+        // ≈ -0.74`) pushes `|t| ≈ 1.14 > 1.0`. Normalising all three channels
+        // shrinks `t_Y` toward zero and pulls the dark surface straight up
+        // toward linear `boxCenter.Y` (over 0.70 linear, >14x brighter in one
+        // frame). Expected, from `Accumulate`'s own tonemapped blend (`fAlpha <=
+        // 0.05` of tonemapped `[7, 7, 7]` into `[0.03, 0.05, 0.08]`): no dark
+        // pixel adjacent to the strip exceeds `0.25` linear on the hit frame,
+        // while an equal-luminance chroma swap still rectifies on its frame.
+        use sp_fidelity::fsr3upscaler::*;
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let display = FfxDimensions2D {
+            width: 48,
+            height: 36,
+        };
+        let (rw, rh) = ffx_fsr3_upscaler_get_render_resolution_from_quality_mode(
+            display.width,
+            display.height,
+            FfxFsr3UpscalerQualityMode::Quality,
+        )
+        .unwrap();
+        let render = FfxDimensions2D {
+            width: rw,
+            height: rh,
+        };
+        let (backend, interface) = ffx_get_interface_wgpu(&device);
+        let mut context = FfxFsr3UpscalerContext::default();
+        ffx_fsr3_upscaler_context_create(
+            &mut context,
+            &FfxFsr3UpscalerContextDescription {
+                flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
+                    | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+                    | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
+                max_render_size: render,
+                max_upscale_size: display,
+                fp_message: None,
+                backend_interface: interface,
+            },
+        )
+        .unwrap();
+        let descs = ffx_fsr3_upscaler_get_shared_resource_descriptions(&context).unwrap();
+        let make_shared = |desc: sp_fidelity::types::FfxCreateResourceDescription<'_>| {
+            let tex = backend
+                .borrow()
+                .ffx_create_texture_wgpu(FfxEffect::Fsr3Upscaler, &desc)
+                .unwrap();
+            (tex, desc.resource_description, desc.name)
+        };
+        let shared_depth = make_shared(descs.dilated_depth);
+        let shared_motion = make_shared(descs.dilated_motion_vectors);
+        let shared_prev_depth = make_shared(descs.reconstructed_prev_nearest_depth);
+
+        let tex = |size: FfxDimensions2D, format, usage, data: &[u8]| {
+            device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: size.width,
+                        height: size.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                data,
+            )
+        };
+        let count = |size: FfxDimensions2D| (size.width * size.height) as usize;
+        let read = wgpu::TextureUsages::TEXTURE_BINDING;
+        const DARK: [f32; 4] = [0.03, 0.05, 0.08, 1.0];
+        const LIGHT: [f32; 4] = [7.0, 7.0, 7.0, 1.0];
+        const WARM: [f32; 4] = [0.08, 0.05, 0.03, 1.0];
+        let dark_color = tex(
+            render,
+            wgpu::TextureFormat::Rgba32Float,
+            read,
+            bytemuck::cast_slice(&DARK.repeat(count(render))),
+        );
+        let strip_row = render.height / 2;
+        let strip_pixels: Vec<f32> = (0..render.height)
+            .flat_map(|y| {
+                let c = if y == strip_row { LIGHT } else { DARK };
+                c.repeat(render.width as usize)
+            })
+            .collect();
+        let strip_color = tex(
+            render,
+            wgpu::TextureFormat::Rgba32Float,
+            read,
+            bytemuck::cast_slice(&strip_pixels),
+        );
+        let warm_color = tex(
+            render,
+            wgpu::TextureFormat::Rgba32Float,
+            read,
+            bytemuck::cast_slice(&WARM.repeat(count(render))),
+        );
+        // Far static surface at 200 m (reversed-Z infinite: near / 200).
+        let depth = tex(
+            render,
+            wgpu::TextureFormat::R32Float,
+            read,
+            bytemuck::cast_slice(&(0.3f32 / 200.0).to_ne_bytes().repeat(count(render))),
+        );
+        let motion = tex(
+            render,
+            wgpu::TextureFormat::Rg32Float,
+            read,
+            bytemuck::cast_slice(&[0.0f32, 0.0].repeat(count(render))),
+        );
+        let exposure = tex(
+            FfxDimensions2D {
+                width: 1,
+                height: 1,
+            },
+            wgpu::TextureFormat::R32Float,
+            read,
+            bytemuck::cast_slice(&[1.0f32]),
+        );
+        let output = tex(
+            display,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            &[0; 8].repeat(count(display)),
+        );
+
+        let phases = ffx_fsr3_upscaler_get_jitter_phase_count(
+            i32::try_from(render.width).unwrap(),
+            i32::try_from(display.width).unwrap(),
+        );
+        // Settle history on DARK (frames 0..11) so `fAccumulation = 1.0` and
+        // `fLumaInstabilityFactor = 0.0`. On frame 12, inject the 1-row HDR
+        // strip with jitter y placing the strip row directly on display row 18
+        // (`fSrcOutputPos.y = 18.5 * 24 / 36 = 12.333`, `fSrcUnjitteredPos.y =
+        // 12.5 - jy`), maximising Gaussian weight `p ≈ 0.833`. On frame 13,
+        // switch the whole frame to WARM (equal-luma chroma swap).
+        let mut hit_max_rgb = 0.0f32;
+        let mut warm_centre = [0.0f32; 3];
+        for frame in 0..14i32 {
+            let (jx, jy) = if frame == 12 {
+                (
+                    0.0,
+                    12.5 - (18.5 * render.height as f32 / display.height as f32),
+                )
+            } else {
+                ffx_fsr3_upscaler_get_jitter_offset(frame, phases).unwrap()
+            };
+            let color_tex = match frame {
+                12 => &strip_color,
+                13 => &warm_color,
+                _ => &dark_color,
+            };
+            let mut description = FfxFsr3UpscalerDispatchDescription {
+                jitter_offset: FfxFloatCoords2D { x: jx, y: jy },
+                motion_vector_scale: FfxFloatCoords2D {
+                    x: -(render.width as f32),
+                    y: -(render.height as f32),
+                },
+                render_size: render,
+                upscale_size: display,
+                enable_sharpening: false,
+                frame_time_delta: 16.6,
+                pre_exposure: 1.0,
+                reset: frame == 0,
+                camera_near: f32::MAX,
+                camera_far: 0.3,
+                camera_fov_angle_vertical: 1.0,
+                view_space_to_meters_factor: 1.0,
+                ..Default::default()
+            };
+            {
+                let mut backend = backend.borrow_mut();
+                let rd = FFX_RESOURCE_STATE_COMPUTE_READ;
+                let wr = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+                description.command_list = backend
+                    .ffx_get_command_list_wgpu(device.create_command_encoder(&Default::default()));
+                description.color = backend.ffx_get_resource_wgpu(color_tex, "color", rd);
+                description.depth = backend.ffx_get_resource_wgpu(&depth, "depth", rd);
+                description.motion_vectors = backend.ffx_get_resource_wgpu(&motion, "motion", rd);
+                description.exposure = backend.ffx_get_resource_wgpu(&exposure, "exposure", rd);
+                description.output = backend.ffx_get_resource_wgpu(&output, "output", wr);
+                description.dilated_depth = backend.ffx_get_described_resource_wgpu(
+                    &shared_depth.0,
+                    shared_depth.1,
+                    shared_depth.2,
+                    wr,
+                );
+                description.dilated_motion_vectors = backend.ffx_get_described_resource_wgpu(
+                    &shared_motion.0,
+                    shared_motion.1,
+                    shared_motion.2,
+                    wr,
+                );
+                description.reconstructed_prev_nearest_depth = backend
+                    .ffx_get_described_resource_wgpu(
+                        &shared_prev_depth.0,
+                        shared_prev_depth.1,
+                        shared_prev_depth.2,
+                        wr,
+                    );
+            }
+            ffx_fsr3_upscaler_context_dispatch(&mut context, &description).unwrap();
+            let mut encoder = backend
+                .borrow_mut()
+                .ffx_take_command_list_wgpu(description.command_list)
+                .unwrap();
+            if frame == 12 || frame == 13 {
+                let rb = readback::Readback::texture(&device, &mut encoder, &output, 0);
+                queue.submit([encoder.finish()]);
+                let bytes = readback::Readback::read_all(&device, vec![rb]).remove(0);
+                let pixel = |x: u32, y: u32| -> [f32; 3] {
+                    let o = ((y * display.width + x) * 8) as usize;
+                    [
+                        half_to_f32(u16::from_le_bytes([bytes[o], bytes[o + 1]])),
+                        half_to_f32(u16::from_le_bytes([bytes[o + 2], bytes[o + 3]])),
+                        half_to_f32(u16::from_le_bytes([bytes[o + 4], bytes[o + 5]])),
+                    ]
+                };
+                if frame == 12 {
+                    for x in 4..display.width - 4 {
+                        let rgb = pixel(x, 18);
+                        hit_max_rgb = hit_max_rgb.max(rgb[0]).max(rgb[1]).max(rgb[2]);
+                    }
+                } else {
+                    // Interior far from strip row: equal-luma chroma swap DARK -> WARM.
+                    warm_centre = pixel(display.width / 2, 4);
+                }
+            } else {
+                queue.submit([encoder.finish()]);
+            }
+        }
+        ffx_fsr3_upscaler_context_destroy(&mut context).unwrap();
+        assert!(
+            hit_max_rgb < 0.25,
+            "SDK-P39: dark tinted surface beside 1-row HDR strip spiked to {hit_max_rgb:.4} \
+             (expected < 0.25 under tonemapped accumulation without chroma-to-luma coupling)"
+        );
+        assert!(
+            (warm_centre[0] - WARM[0]).abs() < 0.01 && (warm_centre[2] - WARM[2]).abs() < 0.01,
+            "equal-luminance chroma swap failed to rectify: got {warm_centre:?}, expected {:?}",
+            &WARM[..3]
+        );
+    }
+
     /// An IEEE binary16 value.
     fn half_to_f32(bits: u16) -> f32 {
         let exponent = i32::from((bits >> 10) & 0x1f);

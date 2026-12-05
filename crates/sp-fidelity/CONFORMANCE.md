@@ -920,6 +920,66 @@ WebGPU's formats and accesses elsewhere too, and the core set's two exact
 store functions are integer arithmetic. `quantizeToF16` and a wider float
 lookup are not used because they are not exact (above).
 
+### SDK-P39 — FSR3 accumulate couples chroma variance into linear-HDR luma in RectifyHistory
+
+A verified bug in AMD's FSR3.1.4 HLSL, corrected in the port. In
+`RectifyHistory` (`ffx_fsr3upscaler_accumulate.h:56–68`), the rectification
+ellipsoid is constructed in uncompressed linear-HDR YCoCg (unlike `Accumulate`,
+which tonemaps before blending, and unlike FSR2's `RectifyHistory`, which clamps
+the three YCoCg axes independently) and normalised across all three channels
+together:
+
+```hlsl
+const FfxFloat32x3 fClampedScaledBoxVec     = ffxMax(fScaledBoxVec, FfxFloat32x3(1.193e-7f, 1.193e-7f, 1.193e-7f));
+const FfxFloat32x3 fTransformedHistoryColor = (data.fHistoryColor - data.clippingBox.boxCenter) / fClampedScaledBoxVec;
+if (length(fTransformedHistoryColor) > 1.f) {
+    const FfxFloat32x3 fClampedHistoryColor      = normalize(fTransformedHistoryColor);
+    const FfxFloat32x3 fFinalClampedHistoryColor = (fClampedHistoryColor * fScaledBoxVec) + data.clippingBox.boxCenter;
+}
+```
+
+Because `normalize(t)` divides `t.x` (luma) by the full 3D length
+`sqrt(t.x² + t.y² + t.z²)`, any small or zero chroma standard deviation couples
+directly into linear-HDR luma:
+
+1. **Tinted dark surface beside a thin neutral HDR emitter:** for a two-colour
+   3×3 neighbourhood with Gaussian bright weight `p` (`exp(-2.3 d²)`), every
+   differing channel has standardised distance `-sqrt(p / (1 - p))`. At rest
+   (`fBoxScale = 3`, radii `(1.7, 1.0, 1.0)`), a single horizontal render row
+   crossing a pixel centre gives `p ≈ 0.833`: luma stays well inside `[-1, 1]`
+   (`t_Y ≈ -0.44`), while `(t_Co, t_Cg) ≈ (-0.74, -0.74)` pushes
+   `length(t) ≈ 1.14 > 1.0` (crossing 1.0 at `p = 0.793`). Normalising in 3D
+   shrinks `t_Y` toward zero and pulls a dark history pixel (`[0.03, 0.05, 0.08]`)
+   straight up toward uncompressed linear `boxCenter.Y` (`> 0.75` linear; up to
+   `1.95` / sRGB `240` in practice) in one frame, even though six of the nine
+   current-frame taps match the history colour identically.
+2. **Flat-chroma / 1-ULP sensitivity:** where all current-frame taps are
+   achromatic (`Co = Cg = 0`), `fClampedScaledBoxVec.yz = 1.193e-7`, so even a
+   single FP16 ULP of chroma residue (`6e-5`) produces `t.yz > 250` and
+   collapses `t_Y` to zero, snapping dark history to `boxCenter.Y`.
+3. **Interaction with `LumaInstability`:** because `LumaInstability` retains
+   only four frames (`N-1..N-4`), a sub-pixel emitter hit once per 18-phase
+   Quality cycle has `fLumaInstabilityFactor = 0` on the hit frame (allowing
+   the clamp spike) and `~1` on the next miss frame (holding the white sparkle
+   for a second frame before snapping back).
+
+The port clamps luma `t.x` to `[-1, 1]` independently of chroma `t.yz`, which
+is normalised to the unit disk (`shaders/wgsl/fsr3upscaler/ffx_fsr3upscaler_accumulate.wgsl`).
+This preserves AMD's exact variance radii `(1.7, 1.0, 1.0) * fBoxScale`,
+behaves identically to upstream on pure-luma ghosts and equal-luminance hue
+swaps, and ensures chroma variance cannot displace an in-range luma (as in
+FSR2's decoupled per-axis clamp).
+
+Evidence. `sp-fidelity-wgpu`'s
+`fsr3_rectify_history_does_not_amplify_dark_tinted_surface_beside_hdr_strip`
+runs FSR3 Quality (`32×24 → 48×36`, reversed-Z infinite depth at 200 m, HDR,
+zero motion) settled on `[0.03, 0.05, 0.08]` and injects a single horizontal
+render row at `[7.0, 7.0, 7.0]` on frame 12, then swaps the whole frame to
+equal-luminance `[0.08, 0.05, 0.03]` on frame 13. Without SDK-P39, row 18
+spikes to `0.8154` linear on frame 12 (violating the `< 0.25` tonemapped
+accumulation bound); with SDK-P39 it stays below `0.25` while frame 13
+rectifies the equal-luminance chroma swap within `0.01`.
+
 ### SDK-P14 — SPD hand-off between workgroups
 
 Frame interpolation marks its mip-5 UAV and counter `globallycoherent`
