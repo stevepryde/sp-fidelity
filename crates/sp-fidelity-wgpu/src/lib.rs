@@ -4535,10 +4535,96 @@ mod tests {
     }
 
     fn check_hdr_strip(dark: [f32; 4], background: [f32; 4], light: [f32; 4], warm: [f32; 4]) {
-        use sp_fidelity::fsr3upscaler::*;
-        let Some((device, queue)) = device() else {
+        // Settle history on dark (frames 0..11) so `fAccumulation = 1.0` and
+        // `fLumaInstabilityFactor = 0.0`. On frame 12, inject the 1-row HDR
+        // strip with jitter y placing the strip row directly on display row 18
+        // (`fSrcOutputPos.y = 18.5 * 24 / 36 = 12.333`, `fSrcUnjitteredPos.y =
+        // 12.5 - jy`), maximising Gaussian weight `p ≈ 0.833`. On frame 13,
+        // switch the whole frame to warm (equal-luma chroma swap).
+        let Some(images) = hdr_sequence(
+            12..14,
+            |frame, jitter| {
+                if frame == 12 {
+                    (0., 12.5 - 18.5 / 1.5)
+                } else {
+                    jitter
+                }
+            },
+            |frame, _, y, _| match frame {
+                12 if y == 12 => light,
+                12 => background,
+                13 => warm,
+                _ => dark,
+            },
+        ) else {
             return;
         };
+        let hit_max_rgb = images[0][18 * 48 + 4..19 * 48 - 4]
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let warm_centre = images[1][4 * 48 + 24];
+        eprintln!("SDK-P39 peak {hit_max_rgb}, hue change {warm_centre:?}");
+        assert!(
+            hit_max_rgb < 0.25,
+            "SDK-P39: dark tinted surface beside 1-row HDR strip spiked to {hit_max_rgb:.4} \
+             (expected < 0.25 under tonemapped accumulation without chroma-to-luma coupling)"
+        );
+        assert!(
+            (warm_centre[0] - warm[0]).abs() < 0.01 && (warm_centre[2] - warm[2]).abs() < 0.01,
+            "equal-luminance chroma swap failed to rectify: got {warm_centre:?}, expected {:?}",
+            &warm[..3]
+        );
+    }
+
+    #[test]
+    fn fsr3_rectify_history_preserves_stationary_subpixel_bars() {
+        // SDK-P40. Same bevelled, one-pixel bars as the AMD replay over a striped HDR
+        // panel. Sampling follows the camera jitter, the panel never moves.
+        let Some(images) = hdr_sequence(
+            35..72,
+            |_, jitter| jitter,
+            |_, x, y, (jx, jy)| {
+                let v = 18. - (y as f32 + 0.5 - jy) * 1.5;
+                let u = (x as f32 + 0.5 - jx) * 1.5 - v * 0.005;
+                let stripe = (v * 8.09 / 8.).rem_euclid(3.) < 1.5;
+                let mut r: f32 = if stripe { 36. } else { 40. };
+                for i in 0..6 {
+                    let d = (u - 6.) * 8.02 / 8. + 6. - (26.91 + 2.73 * i as f32);
+                    if (d + 1.2).abs() < 0.225 || (d - 1.2).abs() < 0.75 {
+                        r = 0.4;
+                    }
+                }
+                for i in 0..6 {
+                    if (u - (26.91 + 2.73 * i as f32)).abs() < 0.5 {
+                        r = 0.001;
+                    }
+                }
+                [r, r, r, 1.]
+            },
+        ) else {
+            return;
+        };
+        // After settling, no single sample should replace more than one
+        // of the eight samples per display pixel in a full Quality cycle.
+        for pair in images.windows(2) {
+            for x in 4..44 {
+                let bounded = |r: f32| r / (1. + r);
+                let i = 18 * 48 + x;
+                let step = (bounded(pair[0][i][0]) - bounded(pair[1][i][0])).abs();
+                assert!(step < 1. / 8., "bar at x={x} jumped {step} in bounded HDR");
+            }
+        }
+    }
+
+    fn hdr_sequence(
+        capture: std::ops::Range<i32>,
+        jitter: impl Fn(i32, (f32, f32)) -> (f32, f32),
+        color: impl Fn(i32, u32, u32, (f32, f32)) -> [f32; 4],
+    ) -> Option<Vec<Vec<[f32; 3]>>> {
+        use sp_fidelity::fsr3upscaler::*;
+        let (device, queue) = device()?;
         let display = FfxDimensions2D {
             width: 48,
             height: 36,
@@ -4603,31 +4689,6 @@ mod tests {
         };
         let count = |size: FfxDimensions2D| (size.width * size.height) as usize;
         let read = wgpu::TextureUsages::TEXTURE_BINDING;
-        let dark_color = tex(
-            render,
-            wgpu::TextureFormat::Rgba32Float,
-            read,
-            bytemuck::cast_slice(&dark.repeat(count(render))),
-        );
-        let strip_row = render.height / 2;
-        let strip_pixels: Vec<f32> = (0..render.height)
-            .flat_map(|y| {
-                let c = if y == strip_row { light } else { background };
-                c.repeat(render.width as usize)
-            })
-            .collect();
-        let strip_color = tex(
-            render,
-            wgpu::TextureFormat::Rgba32Float,
-            read,
-            bytemuck::cast_slice(&strip_pixels),
-        );
-        let warm_color = tex(
-            render,
-            wgpu::TextureFormat::Rgba32Float,
-            read,
-            bytemuck::cast_slice(&warm.repeat(count(render))),
-        );
         // Far static surface at 200 m (reversed-Z infinite: near / 200).
         let depth = tex(
             render,
@@ -4661,28 +4722,24 @@ mod tests {
             i32::try_from(render.width).unwrap(),
             i32::try_from(display.width).unwrap(),
         );
-        // Settle history on dark (frames 0..11) so `fAccumulation = 1.0` and
-        // `fLumaInstabilityFactor = 0.0`. On frame 12, inject the 1-row HDR
-        // strip with jitter y placing the strip row directly on display row 18
-        // (`fSrcOutputPos.y = 18.5 * 24 / 36 = 12.333`, `fSrcUnjitteredPos.y =
-        // 12.5 - jy`), maximising Gaussian weight `p ≈ 0.833`. On frame 13,
-        // switch the whole frame to warm (equal-luma chroma swap).
-        let mut hit_max_rgb = 0.0f32;
-        let mut warm_centre = [0.0f32; 3];
-        for frame in 0..14i32 {
-            let (jx, jy) = if frame == 12 {
-                (
-                    0.0,
-                    12.5 - (18.5 * render.height as f32 / display.height as f32),
-                )
-            } else {
-                ffx_fsr3_upscaler_get_jitter_offset(frame, phases).unwrap()
-            };
-            let color_tex = match frame {
-                12 => &strip_color,
-                13 => &warm_color,
-                _ => &dark_color,
-            };
+        let mut images = Vec::new();
+        for frame in 0..capture.end {
+            let (jx, jy) = jitter(
+                frame,
+                ffx_fsr3_upscaler_get_jitter_offset(frame, phases).unwrap(),
+            );
+            let mut pixels = Vec::with_capacity(count(render));
+            for y in 0..render.height {
+                for x in 0..render.width {
+                    pixels.push(color(frame, x, y, (jx, jy)));
+                }
+            }
+            let color_tex = tex(
+                render,
+                wgpu::TextureFormat::Rgba32Float,
+                read,
+                bytemuck::cast_slice(&pixels),
+            );
             let mut description = FfxFsr3UpscalerDispatchDescription {
                 jitter_offset: FfxFloatCoords2D { x: jx, y: jy },
                 motion_vector_scale: FfxFloatCoords2D {
@@ -4707,7 +4764,7 @@ mod tests {
                 let wr = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
                 description.command_list = backend
                     .ffx_get_command_list_wgpu(device.create_command_encoder(&Default::default()));
-                description.color = backend.ffx_get_resource_wgpu(color_tex, "color", rd);
+                description.color = backend.ffx_get_resource_wgpu(&color_tex, "color", rd);
                 description.depth = backend.ffx_get_resource_wgpu(&depth, "depth", rd);
                 description.motion_vectors = backend.ffx_get_resource_wgpu(&motion, "motion", rd);
                 description.exposure = backend.ffx_get_resource_wgpu(&exposure, "exposure", rd);
@@ -4737,7 +4794,7 @@ mod tests {
                 .borrow_mut()
                 .ffx_take_command_list_wgpu(description.command_list)
                 .unwrap();
-            if frame == 12 || frame == 13 {
+            if capture.contains(&frame) {
                 let rb = readback::Readback::texture(&device, &mut encoder, &output, 0);
                 queue.submit([encoder.finish()]);
                 let bytes = readback::Readback::read_all(&device, vec![rb]).remove(0);
@@ -4749,31 +4806,17 @@ mod tests {
                         half_to_f32(u16::from_le_bytes([bytes[o + 4], bytes[o + 5]])),
                     ]
                 };
-                if frame == 12 {
-                    for x in 4..display.width - 4 {
-                        let rgb = pixel(x, 18);
-                        hit_max_rgb = hit_max_rgb.max(rgb[0]).max(rgb[1]).max(rgb[2]);
-                    }
-                } else {
-                    // Interior far from strip row: equal-luma chroma swap dark -> warm.
-                    warm_centre = pixel(display.width / 2, 4);
-                }
+                images.push(
+                    (0..display.height)
+                        .flat_map(|y| (0..display.width).map(move |x| pixel(x, y)))
+                        .collect(),
+                );
             } else {
                 queue.submit([encoder.finish()]);
             }
         }
         ffx_fsr3_upscaler_context_destroy(&mut context).unwrap();
-        eprintln!("SDK-P39 peak {hit_max_rgb}, hue change {warm_centre:?}");
-        assert!(
-            hit_max_rgb < 0.25,
-            "SDK-P39: dark tinted surface beside 1-row HDR strip spiked to {hit_max_rgb:.4} \
-             (expected < 0.25 under tonemapped accumulation without chroma-to-luma coupling)"
-        );
-        assert!(
-            (warm_centre[0] - warm[0]).abs() < 0.01 && (warm_centre[2] - warm[2]).abs() < 0.01,
-            "equal-luminance chroma swap failed to rectify: got {warm_centre:?}, expected {:?}",
-            &warm[..3]
-        );
+        Some(images)
     }
 
     /// An IEEE binary16 value.

@@ -158,6 +158,13 @@ CORRECTIONS = {
                      '        const FfxFloat32x3 fClampedHistoryColor = normalize(fTransformedHistoryColor);',
                      'if (any(abs(fTransformedHistoryColor) > 1.f)) {\n'
                      '        const FfxFloat32x3 fClampedHistoryColor = clamp(fTransformedHistoryColor, -1.f, 1.f);')],
+        'SDK-P40': [('fsr3upscaler/ffx_fsr3upscaler_accumulate.h',
+                     'data.fHistoryColor = ffxLerp(fFinalClampedHistoryColor, data.fHistoryColor, ffxSaturate(fHistoryContribution));',
+                     'const FfxFloat32 confidence = FfxFloat32(!params.bIsNewSample) * data.fHistoryWeight * (1.0f - max(params.fReactiveMask, params.fDisocclusion));\n'
+                     '        const FfxFloat32 current = data.fUpsampledWeight / max(FSR3UPSCALER_EPSILON, data.fUpsampledWeight + data.fHistoryWeight);\n'
+                     '        const FfxFloat32 contrast = 1.0f - MinDividedByMax(data.clippingBox.aabbMin.x, data.clippingBox.aabbMax.x, 1.0f);\n'
+                     '        const FfxFloat32 keep = max(fHistoryContribution, confidence * contrast * (1.0f - current));\n'
+                     '        data.fHistoryColor = ffxLerp(fFinalClampedHistoryColor, data.fHistoryColor, ffxSaturate(keep));')],
     },
     'fsr2': {
         # Off-screen taps carry no rectification-box weight, as in

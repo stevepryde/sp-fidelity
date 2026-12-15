@@ -68,7 +68,17 @@ fn RectifyHistory(params: AccumulationPassCommonParams, data: ptr<function, Accu
 
         // Scale history color using rectification info, also using accumulation mask to avoid potential invalid color protection
         var fHistoryContribution: FfxFloat32 = max(params.fLumaInstabilityFactor, (*data).fLockContributionThisFrame) * params.fAccumulation * (1 - params.fDisocclusion);
-        (*data).fHistoryColor = mix(fFinalClampedHistoryColor, (*data).fHistoryColor, ffxSaturate_f32(fHistoryContribution));
+        // SDK-P40: a thin feature can miss the heavily weighted taps of
+        // the variance box, even with full accumulation and no disocclusion.
+        // Use the ridge detector's luma contrast across the full footprint
+        // and the history share of the Lanczos resolve. A weak current
+        // sample should not replace reliable edge history by clipping it
+        // before the blend. Flat regions retain the SDK's rejection.
+        let confidence = FfxFloat32(!params.bIsNewSample) * (*data).fHistoryWeight * (1.0 - max(params.fReactiveMask, params.fDisocclusion));
+        let current = (*data).fUpsampledWeight / max(FSR3UPSCALER_EPSILON, (*data).fUpsampledWeight + (*data).fHistoryWeight);
+        let contrast = 1.0 - MinDividedByMax_f32_f32_f32((*data).clippingBox.aabbMin.x, (*data).clippingBox.aabbMax.x, 1.0);
+        let keep = max(fHistoryContribution, confidence * contrast * (1.0 - current));
+        (*data).fHistoryColor = mix(fFinalClampedHistoryColor, (*data).fHistoryColor, ffxSaturate_f32(keep));
     }
 }
 

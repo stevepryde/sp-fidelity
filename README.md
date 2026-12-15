@@ -13,15 +13,15 @@ no further frame-generation development is planned.
 A standalone, unofficial Rust and WGSL port of FSR2, FSR3.1.4 and the
 FidelityFX Reflections Denoiser from the C++ and HLSL in [AMD FidelityFX SDK 1.1.4](crates/sp-fidelity/vendor/sdk-1.1.4/source-revision.txt),
 produced entirely using AI coding agents, with a wgpu backend.
-Not affiliated with, endorsed by, or supported by AMD. Vendored C++/HLSL remains
-unchanged; the port's corrections of verified SDK bugs (FSR2's accumulate at the
-frame's edges, [SDK-P35](crates/sp-fidelity/CONFORMANCE.md#sdk-p35--fsr2-accumulate-border-taps-in-the-rectification-box),
+Not affiliated with, endorsed by, or supported by AMD. The vendored C++ and HLSL are unchanged. The conformance record describes
+the port's corrections for FSR2 frame edges
+([SDK-P35](crates/sp-fidelity/CONFORMANCE.md#sdk-p35--fsr2-accumulate-border-taps-in-the-rectification-box),
 [SDK-P36](crates/sp-fidelity/CONFORMANCE.md#sdk-p36--fsr2-accumulate-writes-a-weightless-upsample-unnormalised),
-[SDK-P37](crates/sp-fidelity/CONFORMANCE.md#sdk-p37--fsr2-accumulate-deringing-bounds-take-off-screen-taps)
-and FSR3's `RectifyHistory` coupling between colour channels,
-[SDK-P39](crates/sp-fidelity/CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory))
-and Rust-only frame-interpolation corrections and their limits are described
-in the [conformance record](crates/sp-fidelity/CONFORMANCE.md#sdk-p34--outgoing-stationary-geometry).
+[SDK-P37](crates/sp-fidelity/CONFORMANCE.md#sdk-p37--fsr2-accumulate-deringing-bounds-take-off-screen-taps)),
+FSR3 colour channels and thin edges
+([SDK-P39](crates/sp-fidelity/CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory),
+[SDK-P40](crates/sp-fidelity/CONFORMANCE.md#sdk-p40--fsr3-rectification-of-subpixel-edges))
+and [frame interpolation](crates/sp-fidelity/CONFORMANCE.md#sdk-p34--outgoing-stationary-geometry).
 
 ## Features
 
@@ -53,10 +53,14 @@ Add the crates.io dependencies:
 
 ```toml
 [dependencies]
-sp-fidelity = "0.3.6"
-sp-fidelity-wgpu = "0.3.6"
+sp-fidelity = "0.3.7"
+sp-fidelity-wgpu = "0.3.7"
 wgpu = "30.0.1"
 ```
+
+0.3.7 reduces flicker on thin, high-contrast edges during FSR3 upscaling.
+When a new sample carries little weight, it can no longer discard most of
+the accumulated edge colour before blending. No application changes are needed.
 
 0.3.6 fixes colour flashes along stationary edges in FSR3. Each YCoCg channel
 now limits its own history independently, so low variation in one channel

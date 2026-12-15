@@ -1,6 +1,6 @@
 //! Complete FSR 3.1 host sequences through wgpu, replayed pass by pass with
 //! AMD's unchanged HLSL from the captured inputs. Every UAV mip is compared.
-//! A second, strict comparison of both accumulators uses the SDK-P39 export.
+//! A second, strict comparison of both accumulators uses the SDK-P39 + SDK-P40 export.
 //!
 //! Run explicitly after generating the selected variants:
 //! `cargo test -p sp-fidelity-oracle --release --test fsr3upscaler_passes -- --ignored --nocapture`
@@ -395,21 +395,18 @@ fn original_hlsl_pulls_a_warm_strip_into_dark_history() {
     assert!(hit[0] > 0.25 && hit[1] < 0.25, "SDK-P39 control: {hit:?}");
 }
 
-fn run_case(
+fn dispatch_case(
     gpu: &gpu::Gpu,
+    directory: &Path,
     name: &str,
-    flags: u32,
     lut: bool,
-    render: (u32, u32),
-    display: (u32, u32),
-) -> (compare::Comparison, PathBuf) {
-    let directory = gpu::case_directory(name);
-    let application = Application::new(
-        gpu,
-        render,
-        display,
-        flags & FFX_FSR3UPSCALER_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS != 0,
-    );
+    application: &Application,
+    case: &Case,
+    updates: &[Vec<(&str, Vec<u8>)>],
+) -> Vec<Value> {
+    let render = case.max_render;
+    let display = case.display;
+    let flags = case.flags;
     let (backend, interface) = ffx_get_interface_wgpu(&gpu.device);
     let mut capabilities = backend.borrow_mut().get_device_capabilities().unwrap();
     if lut {
@@ -418,49 +415,8 @@ fn run_case(
         capabilities.maximum_supported_shader_model = FfxShaderModel::ShaderModel6_2;
     }
     let interface = gpu_support::with_capabilities(interface, capabilities);
-    let mut ops = Vec::new();
-    for index in 0..5 {
-        if index == 2 {
-            ops.push(Op::Generate(support::generate(render, 15)));
-        }
-        let mut f = support::frame(index, RenderSize::Explicit(render.0, render.1));
-        f.motion_vector_scale = (-(render.0 as f32), -(render.1 as f32));
-        f.present |= support::EXPOSURE
-            | support::REACTIVE
-            | support::TRANSPARENCY_AND_COMPOSITION
-            | support::SHARED;
-        f.sharpen = index % 2 == 1;
-        f.sharpness = index as f32 / 4.0;
-        f.reset = index == 0 || index == 3;
-        if index == 4 {
-            f.flags = FFX_FSR3UPSCALER_DISPATCH_DRAW_DEBUG_VIEW;
-        }
-        if flags & FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED != 0 {
-            f.camera_near = f32::MAX;
-            f.camera_far = 0.1;
-        }
-        ops.push(Op::Dispatch(f));
-    }
-    let case = Case {
-        flags,
-        max_render: render,
-        display,
-        color: render,
-        ops,
-    };
-    let updates: Vec<Vec<(&str, Vec<u8>)>> = case
-        .ops
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            vec![
-                ("color", color(render, index, false)),
-                ("opaque-only", color(render, index, true)),
-            ]
-        })
-        .collect();
-    gpu::write_inputs(&directory, &application.inputs, &updates);
-    let events = write_cpp_trace(&directory, name, capabilities, &case, &application);
+    gpu::write_inputs(directory, &application.inputs, updates);
+    let events = write_cpp_trace(directory, name, capabilities, case, application);
     let mut context = FfxFsr3UpscalerContext::default();
     ffx_fsr3_upscaler_context_create(
         &mut context,
@@ -479,7 +435,7 @@ fn run_case(
         },
     )
     .unwrap();
-    let capture = Capture::install(&mut backend.borrow_mut(), &directory, &FSR3UPSCALER);
+    let capture = Capture::install(&mut backend.borrow_mut(), directory, &FSR3UPSCALER);
     for (index, op) in case.ops.iter().enumerate() {
         for (name, bytes) in &updates[index] {
             gpu::upload(&gpu.queue, &application.input(name).texture, bytes);
@@ -590,6 +546,66 @@ fn run_case(
         capture.save(&gpu.device);
     }
     ffx_fsr3_upscaler_context_destroy(&mut context).unwrap();
+    events
+}
+
+fn run_case(
+    gpu: &gpu::Gpu,
+    name: &str,
+    flags: u32,
+    lut: bool,
+    render: (u32, u32),
+    display: (u32, u32),
+) -> (compare::Comparison, PathBuf) {
+    let directory = gpu::case_directory(name);
+    let application = Application::new(
+        gpu,
+        render,
+        display,
+        flags & FFX_FSR3UPSCALER_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS != 0,
+    );
+    let mut ops = Vec::new();
+    for index in 0..5 {
+        if index == 2 {
+            ops.push(Op::Generate(support::generate(render, 15)));
+        }
+        let mut f = support::frame(index, RenderSize::Explicit(render.0, render.1));
+        f.motion_vector_scale = (-(render.0 as f32), -(render.1 as f32));
+        f.present |= support::EXPOSURE
+            | support::REACTIVE
+            | support::TRANSPARENCY_AND_COMPOSITION
+            | support::SHARED;
+        f.sharpen = index % 2 == 1;
+        f.sharpness = index as f32 / 4.0;
+        f.reset = index == 0 || index == 3;
+        if index == 4 {
+            f.flags = FFX_FSR3UPSCALER_DISPATCH_DRAW_DEBUG_VIEW;
+        }
+        if flags & FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED != 0 {
+            f.camera_near = f32::MAX;
+            f.camera_far = 0.1;
+        }
+        ops.push(Op::Dispatch(f));
+    }
+    let case = Case {
+        flags,
+        max_render: render,
+        display,
+        color: render,
+        ops,
+    };
+    let updates: Vec<Vec<(&str, Vec<u8>)>> = case
+        .ops
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            vec![
+                ("color", color(render, index, false)),
+                ("opaque-only", color(render, index, true)),
+            ]
+        })
+        .collect();
+    let events = dispatch_case(gpu, &directory, name, lut, &application, &case, &updates);
     gpu::replay(&directory, &FSR3UPSCALER);
     let mut frame = 0usize;
     let mut epilogues = HashSet::new();
@@ -620,7 +636,7 @@ fn run_case(
         ) && (d.resource == "output" || d.resource.starts_with("FSR3UPSCALER_InternalUpscaled"))
         {
             return Ok(
-                "SDK-P22/P39: checked separately against the corrected HLSL with strict compilation",
+                "SDK-P22/P39/P40: checked separately against the corrected HLSL with strict compilation",
             );
         }
         if d.stage == "fsr3upscaler_shading_change_pyramid" && d.resource == "FSR3UPSCALER_SpdMips"
@@ -735,7 +751,7 @@ fn strict_pass(directory: &Path, selected: FfxFsr3UpscalerPass) -> compare::Comp
     // Only the accumulators diverge by design. Keep the original SDK as
     // the reference for every other pass and the independent flash repro.
     const CORRECTED: sp_fidelity_oracle::Effect = sp_fidelity_oracle::Effect {
-        name: "fsr3upscaler-sdk-p39",
+        name: "fsr3upscaler-sdk-p39-sdk-p40",
         ..FSR3UPSCALER
     };
     let reference = if selected == FfxFsr3UpscalerPass::Accumulate as u32
@@ -993,4 +1009,104 @@ fn all_meaningful_permutations_match_hlsl_references() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// SDK-P40. Both implementations carry their own history. Sample an
+/// analytic achromatic grating with one-pixel bars and bevels over a
+/// striped HDR emitter. Flat depth, fixed exposure and zero motion or
+/// masks isolate rectification from disocclusion and application policy.
+#[test]
+#[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
+fn original_subpixel_bar_flashes_without_motion() {
+    let name = "fsr3upscaler-subpixel";
+    let directory = gpu::case_directory(name);
+    let gpu = gpu::Gpu::new(false, None);
+    let render = (32, 24);
+    let display = (48, 36);
+    let mut application = Application::new(&gpu, render, display, false);
+    for input in &mut application.inputs {
+        match input.name {
+            "depth" => input.bytes = (0.3f32 / 200.0).to_le_bytes().repeat(32 * 24),
+            "motion-vectors" | "reactive" | "transparency-and-composition" => input.bytes.fill(0),
+            _ => continue,
+        }
+        gpu::upload(&gpu.queue, &input.texture, &input.bytes);
+    }
+    let mut ops = Vec::new();
+    let mut updates = Vec::new();
+    for frame in 0..72 {
+        let mut f = support::frame(0, RenderSize::Explicit(render.0, render.1));
+        f.present |= support::EXPOSURE
+            | support::SHARED
+            | support::REACTIVE
+            | support::TRANSPARENCY_AND_COMPOSITION;
+        f.motion_vector_scale = (-32.0, -24.0);
+        f.camera_near = f32::MAX;
+        f.camera_far = 0.3;
+        f.reset = frame == 0;
+        f.jitter = support::Jitter::Sequence(frame);
+        ops.push(Op::Dispatch(f));
+        let (jx, jy) = ffx_fsr3_upscaler_get_jitter_offset(frame, 18).unwrap();
+        let color = image(render, |x, y| {
+            let v = 18. - (y as f32 + 0.5 - jy) * 1.5;
+            let u = (x as f32 + 0.5 - jx) * 1.5 - v * 0.005;
+            let stripe = (v * 8.09 / 8.).rem_euclid(3.) < 1.5;
+            let mut r: f32 = if stripe { 36. } else { 40. };
+            for i in 0..6 {
+                let d = (u - 6.) * 8.02 / 8. + 6. - (26.91 + 2.73 * i as f32);
+                if (d + 1.2).abs() < 0.225 || (d - 1.2).abs() < 0.75 {
+                    r = 0.4;
+                }
+            }
+            for i in 0..6 {
+                if (u - (26.91 + 2.73 * i as f32)).abs() < 0.5 {
+                    r = 0.001;
+                }
+            }
+            [r, r, r, 1.]
+                .into_iter()
+                .flat_map(|v| half(v).to_le_bytes())
+                .collect()
+        });
+        updates.push(vec![("color", color)]);
+    }
+    let case = Case {
+        flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
+        max_render: render,
+        display,
+        color: render,
+        ops,
+    };
+    dispatch_case(&gpu, &directory, name, false, &application, &case, &updates);
+    let output = directory.join("original");
+    gpu::run_strict_sequence(&directory, &FSR3UPSCALER.shaders(), &output);
+    // Two cycles after settling. With eight source samples per display
+    // pixel per cycle, no single sample should replace over 1/8 of the
+    // full range in the accumulator's bounded HDR blend space.
+    let worst_step = |output: &Path| {
+        let mut last = [0.; 48];
+        let mut peak = 0f64;
+        for frame in 35..72 {
+            let path = format!("frame-{frame}/fsr3upscaler_accumulate/output.mip-0.bin");
+            let data = fs::read(output.join(path)).unwrap();
+            for (x, prev) in last.iter_mut().enumerate().take(45).skip(22) {
+                let offset = (18 * 48 + x) * 8;
+                let r = compare::half(u16::from_le_bytes([data[offset], data[offset + 1]]));
+                let now = r / (1. + r);
+                assert!(now.is_finite());
+                if frame > 35 {
+                    peak = peak.max((now - *prev).abs());
+                }
+                *prev = now;
+            }
+        }
+        peak
+    };
+    let original = worst_step(&output);
+    let corrected = worst_step(&directory.join("wgpu"));
+    eprintln!("original step {original}, WGSL step {corrected}");
+    assert!(original > 1. / 8.);
+    assert!(corrected < 1. / 8.);
 }

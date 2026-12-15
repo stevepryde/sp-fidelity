@@ -203,7 +203,7 @@ sampling was also independently bitexact before rectification. These controls
 do not edit the vendored HLSL, exported oracle shaders, or runtime WGSL.
 
 Since SDK-P39, the ordinary replay still uses unmodified AMD HLSL. Strict
-accumulation replays use the separate SDK-P39 HLSL export for both the
+accumulation replays use the separate SDK-P39 + SDK-P40 HLSL export for both the
 standard and sharpened passes. The per-channel clamp removes the normalisation
 that required builtin alignment. Strict comparisons still require exact output
 with the two reciprocal folds. All other passes retain their original references.
@@ -1006,6 +1006,33 @@ runs the perturbed case. The chroma disk alone gave a peak of 0.88672 on
 row 18. Independent clipping gives 0.05170, below the same 0.25 bound, and
 resolves the following equal-luma colour change to [0.0625, 0.03125, 0].
 The neutral-strip case above still peaks at 0.10327.
+
+### SDK-P40 — FSR3 rectification of subpixel edges
+
+The original FSR3 accumulator limits history to the variance box before
+mixing in the new sample. A thin bar can leave just the brightest or
+darkest taps in the high-weight part of that box. Even when the current
+Lanczos weight is near zero, this clip can replace most of the history
+of an unoccluded pixel. The following blend cannot undo it.
+
+`original_subpixel_bar_flashes_without_motion` in the oracle drives the
+unchanged C++ host and original HLSL from analytic greyscale inputs.
+A 32×24 image sampled at Quality jitter offsets represents opaque bars
+over a striped HDR emitter at 48×36. Constant depth and exposure, zero
+motion, zero masks and neutral colours isolate the defect from motion,
+disocclusion and chroma coupling. Each implementation carries its own
+history. Over two settled cycles the largest consecutive bounded red
+step on M5 Metal was 0.458 for the original and 0.021 for the port.
+
+The correction retains the SDK's locks and luma instability. Its lower
+bound on history protection is the product of the existing motion-limited
+history weight, one minus the larger of reactivity and disocclusion,
+the ridge detector's luma contrast over the sample box and the history
+fraction of the upcoming blend. Newly visible pixels without reprojected
+history, uniform footprints and rejected samples gain no extra protection.
+The calculation needs no additional textures or buffers. Unmarked changes
+in high-contrast regions can take longer to settle. The strict
+comparison uses a separately corrected HLSL export for both accumulators.
 
 ### SDK-P14 — SPD hand-off between workgroups
 

@@ -33,7 +33,9 @@ standalone generate-reactive host call remains a no-op; its GPU pass is ported.
 
 FSR3 limits history independently in each YCoCg channel to prevent flashes
 along stationary coloured edges. See [SDK-P39](CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory)
-for the difference from the original shader.
+for the difference from the original shader. At high-contrast edges, the
+accumulator now also accounts for how much weight a new sample carries
+when clipping history ([SDK-P40](CONFORMANCE.md#sdk-p40--fsr3-rectification-of-subpixel-edges)).
 
 ## Reflections denoiser
 
