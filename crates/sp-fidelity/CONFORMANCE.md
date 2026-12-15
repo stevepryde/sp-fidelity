@@ -183,14 +183,14 @@ frame-generation shader exports compile as Metal pipelines. Naga validates
 1,280 upscaler, 176 frame-interpolation, and 28 optical-flow pass/permutation
 combinations. Wave64 reflection coverage is host-only.
 
-The upscaler's 64 meaningful GPU contexts capture 10,368 UAV/mip outputs.
+Before SDK-P39, the upscaler's 64 meaningful GPU contexts captured 10,368 UAV/mip outputs.
 The final sweep produced 9,658 exact outputs and 710 differences, all in accumulation,
 accumulation with sharpening, or luminance frame information. Every captured
 prepare-input, prepare-reactivity, luma-instability, shading-change, debug,
 reactive-generation, and RCAS output matched exactly in that sweep. Separate
 auto-exposure sequences exercise the shading-pyramid threshold boundary.
 
-Strict controls distinguish compiler behavior from port arithmetic. DXC folds
+The original strict controls distinguished compiler behavior from port arithmetic. DXC folds
 the two rectification divisions by 20 into multiplication by the rounded f32
 reciprocal, while SPIRV-Cross emits `fast::normalize` and Naga emits regular
 `metal::normalize`, even with Metal fast math disabled. With the reciprocal
@@ -201,6 +201,12 @@ all 832 outputs exactly. Six temporal scenarios add 932 ordinary outputs
 (75 exact, 3 different), and 78/78 exact builtin-aligned outputs. FP16 history
 sampling was also independently bitexact before rectification. These controls
 do not edit the vendored HLSL, exported oracle shaders, or runtime WGSL.
+
+Since SDK-P39, the ordinary replay still uses unmodified AMD HLSL. Strict
+accumulation replays use the separate SDK-P39 HLSL export for both the
+standard and sharpened passes. The per-channel clamp removes the normalisation
+that required builtin alignment. Strict comparisons still require exact output
+with the two reciprocal folds. All other passes retain their original references.
 
 A one-workgroup shading-pyramid control compares all 35 mip snapshots exactly
 in each precision with strict compilation. Normal Metal fast math can change
@@ -847,7 +853,7 @@ the SDK-formats set to tier2.
   and a NaN, identical.
 - The pass oracle (the unchanged HLSL on Metal, from the port's inputs of
   every job), FSR3's three temporal sequences in FP32 and FP16, on each set
-  (`all_passes_match_the_unchanged_hlsl_over_temporal_sequences`, `…_on_the_sdk_formats_resource_set`,
+  (`all_passes_match_hlsl_references_over_temporal_sequences`, `…_on_the_sdk_formats_resource_set`,
   `…_on_the_core_resource_set`): 840 exact dumps and 92 within the
   exceptions recorded above on every set, 82 of them SDK-P22 and 10 the
   frame info, where the unchanged HLSL's one dispatch races (SDK-P14): its
@@ -963,12 +969,13 @@ directly into linear-HDR luma:
    the clamp spike) and `~1` on the next miss frame (holding the white sparkle
    for a second frame before snapping back).
 
-The port clamps luma `t.x` to `[-1, 1]` independently of chroma `t.yz`, which
-is normalised to the unit disk (`shaders/wgsl/fsr3upscaler/ffx_fsr3upscaler_accumulate.wgsl`).
-This preserves AMD's exact variance radii `(1.7, 1.0, 1.0) * fBoxScale`,
-behaves identically to upstream on pure-luma ghosts and equal-luminance hue
-swaps, and ensures chroma variance cannot displace an in-range luma (as in
-FSR2's decoupled per-axis clamp).
+The first correction isolated Y but still normalised Co and Cg together.
+A nearly constant Cg can therefore pull an in-range Co toward the current
+mean. On a warm edge this adds red to a dark pixel as jitter changes coverage.
+The port now clips each component of `t` to `[-1, 1]` independently, as FSR2
+does, keeping FSR3's variance radii `(1.7, 1.0, 1.0) * fBoxScale` and its
+lock and luma-instability protection. A constant axis can still reject its own
+history on a real colour change.
 
 Evidence. `sp-fidelity-wgpu`'s
 `fsr3_rectify_history_does_not_amplify_dark_tinted_surface_beside_hdr_strip`
@@ -979,6 +986,26 @@ equal-luminance `[0.08, 0.05, 0.03]` on frame 13. Without SDK-P39, row 18
 spikes to `0.8154` linear on frame 12 (violating the `< 0.25` tonemapped
 accumulation bound); with SDK-P39 it stays below `0.25` while frame 13
 rectifies the equal-luminance chroma swap within `0.01`.
+
+The negative control `original_hlsl_pulls_a_warm_strip_into_dark_history`
+in the oracle's `fsr3upscaler_passes` test runs AMD's C++ host and unmodified
+HLSL on Metal in strict mode. It carries its own history from analytic inputs,
+without a renderer or captured port resources. The same Quality geometry has
+unit exposure, no masks and a gray plane at 1/32. Only the left half has one
+extra FP16 ULP of green (1/32768) for the first 12 frames. On frame 12 both
+halves receive identical gray and a single row of [4, 3, 2] centred on output
+row 18. Both colours have Cg zero, while Co spans [0, 1]. The previous green
+difference moves Cg by 1/65536, about 128 times the guarded radius. With the
+same subpixel phase, red at x = 12 and 36 goes from 0.03125 on both sides to
+3.32422 and 0.05167 respectively. The change in history cannot account for
+that red difference under independent channel clipping.
+
+The backend test
+`fsr3_rectify_history_does_not_pull_red_from_a_warm_strip_into_dark_history`
+runs the perturbed case. The chroma disk alone gave a peak of 0.88672 on
+row 18. Independent clipping gives 0.05170, below the same 0.25 bound, and
+resolves the following equal-luma colour change to [0.0625, 0.03125, 0].
+The neutral-strip case above still peaks at 0.10327.
 
 ### SDK-P14 — SPD hand-off between workgroups
 

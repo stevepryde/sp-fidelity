@@ -18,7 +18,7 @@ unchanged; the port's corrections of verified SDK bugs (FSR2's accumulate at the
 frame's edges, [SDK-P35](crates/sp-fidelity/CONFORMANCE.md#sdk-p35--fsr2-accumulate-border-taps-in-the-rectification-box),
 [SDK-P36](crates/sp-fidelity/CONFORMANCE.md#sdk-p36--fsr2-accumulate-writes-a-weightless-upsample-unnormalised),
 [SDK-P37](crates/sp-fidelity/CONFORMANCE.md#sdk-p37--fsr2-accumulate-deringing-bounds-take-off-screen-taps)
-and FSR3's `RectifyHistory` chroma-to-luma coupling in linear HDR,
+and FSR3's `RectifyHistory` coupling between colour channels,
 [SDK-P39](crates/sp-fidelity/CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory))
 and Rust-only frame-interpolation corrections and their limits are described
 in the [conformance record](crates/sp-fidelity/CONFORMANCE.md#sdk-p34--outgoing-stationary-geometry).
@@ -53,10 +53,14 @@ Add the crates.io dependencies:
 
 ```toml
 [dependencies]
-sp-fidelity = "0.3.5"
-sp-fidelity-wgpu = "0.3.5"
+sp-fidelity = "0.3.6"
+sp-fidelity-wgpu = "0.3.6"
 wgpu = "30.0.1"
 ```
+
+0.3.6 fixes colour flashes along stationary edges in FSR3. Each YCoCg channel
+now limits its own history independently, so low variation in one channel
+cannot erase valid detail in another. No application changes are needed.
 
 0.3.5 fixes FSR3 `RectifyHistory` coupling chroma variance into linear-HDR luma
 (CONFORMANCE.md SDK-P39), preventing bright luminance spikes on tinted or

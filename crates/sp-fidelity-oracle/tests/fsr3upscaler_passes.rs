@@ -1,5 +1,6 @@
 //! Complete FSR 3.1 host sequences through wgpu, replayed pass by pass with
 //! AMD's unchanged HLSL from the captured inputs. Every UAV mip is compared.
+//! A second, strict comparison of both accumulators uses the SDK-P39 export.
 //!
 //! Run explicitly after generating the selected variants:
 //! `cargo test -p sp-fidelity-oracle --release --test fsr3upscaler_passes -- --ignored --nocapture`
@@ -264,6 +265,136 @@ impl Application {
     }
 }
 
+fn write_cpp_trace(
+    directory: &Path,
+    name: &str,
+    capabilities: FfxDeviceCapabilities,
+    case: &Case,
+    application: &Application,
+) -> Vec<Value> {
+    let (events, init_data) = support::run_cpp(name, capabilities, &case.words());
+    // Application UAVs need writable allocations in the Metal oracle.
+    let mut trace = String::new();
+    for name in [
+        "output",
+        "out-reactive",
+        "dilated-depth",
+        "dilated-motion-vectors",
+        "reconstructed-prev-nearest-depth",
+    ] {
+        let input = application.input(name);
+        let t = &input.texture;
+        trace += &json!([
+            "resource",
+            name,
+            FfxResourceType::Texture2D as u32,
+            input.format as u32,
+            t.width(),
+            t.height(),
+            1,
+            FFX_RESOURCE_USAGE_UAV,
+            FfxResourceInitDataType::Uninitialized as u32,
+            0,
+            0
+        ])
+        .to_string();
+        trace.push('\n');
+    }
+    for event in &events {
+        trace += &event.to_string();
+        trace.push('\n');
+    }
+    fs::write(directory.join("cpp.jsonl"), trace).unwrap();
+    for (name, bytes) in init_data {
+        fs::write(directory.join("inputs").join(format!("{name}.bin")), bytes).unwrap();
+    }
+    events
+}
+
+/// SDK-P39 negative control. AMD's C++ host and unchanged HLSL carry their
+/// own history from synthetic application inputs. No captured port data.
+/// At the hit both halves receive exactly the same warm row over gray.
+/// Only the left half had one extra FP16 ULP of green in its history.
+#[test]
+#[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
+fn original_hlsl_pulls_a_warm_strip_into_dark_history() {
+    let name = "fsr3upscaler-warm-strip";
+    let directory = gpu::case_directory(name);
+    let gpu = gpu::Gpu::new(false, None);
+    let render = (32, 24);
+    let display = (48, 36);
+    let mut application = Application::new(&gpu, render, display, false);
+    for input in &mut application.inputs {
+        match input.name {
+            "depth" => input.bytes = (0.3f32 / 200.0).to_le_bytes().repeat(32 * 24),
+            "motion-vectors" | "reactive" | "transparency-and-composition" => input.bytes.fill(0),
+            _ => {}
+        }
+    }
+    let mut ops = Vec::new();
+    let mut updates = Vec::new();
+    for frame in 0..=12 {
+        let mut f = support::frame(0, RenderSize::Explicit(render.0, render.1));
+        f.present |= support::EXPOSURE | support::SHARED;
+        f.motion_vector_scale = (-32.0, -24.0);
+        f.camera_near = f32::MAX;
+        f.camera_far = 0.3;
+        f.reset = frame == 0;
+        // Centre render row 12 on output row 18 on the hit.
+        f.jitter = if frame == 12 {
+            support::Jitter::Explicit(0.0, 12.5 - 18.5 * 24.0 / 36.0)
+        } else {
+            support::Jitter::Sequence(frame)
+        };
+        ops.push(Op::Dispatch(f));
+        let color = image(render, |x, y| {
+            let gray = 1.0 / 32.0;
+            let rgba = if frame == 12 && y == 12 {
+                [4.0, 3.0, 2.0, 1.0]
+            } else if frame < 12 && x < 16 {
+                [gray, gray + 1.0 / 32768.0, gray, 1.0]
+            } else {
+                [gray, gray, gray, 1.0]
+            };
+            rgba.into_iter()
+                .flat_map(|v| half(v).to_le_bytes())
+                .collect()
+        });
+        updates.push(vec![("color", color)]);
+    }
+    let case = Case {
+        flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
+        max_render: render,
+        display,
+        color: render,
+        ops,
+    };
+    gpu::write_inputs(&directory, &application.inputs, &updates);
+    write_cpp_trace(
+        &directory,
+        name,
+        support::wave32_fp32(),
+        &case,
+        &application,
+    );
+    let output = directory.join("original");
+    gpu::run_strict_sequence(&directory, &FSR3UPSCALER.shaders(), &output);
+    let red = |frame, x: usize| {
+        let path = format!("frame-{frame}/fsr3upscaler_accumulate/output.mip-0.bin");
+        let data = fs::read(output.join(path)).unwrap();
+        let offset = (18 * 48 + x) * 8;
+        compare::half(u16::from_le_bytes([data[offset], data[offset + 1]]))
+    };
+    // Same display subpixel phase, away from the seam and image borders.
+    let before = [red(11, 12), red(11, 36)];
+    let hit = [red(12, 12), red(12, 36)];
+    eprintln!("AMD original: settled {before:?}, warm strip {hit:?}");
+    assert!(before.iter().all(|v| (v - 1.0 / 32.0).abs() < 0.001));
+    assert!(hit[0] > 0.25 && hit[1] < 0.25, "SDK-P39 control: {hit:?}");
+}
+
 fn run_case(
     gpu: &gpu::Gpu,
     name: &str,
@@ -329,42 +460,7 @@ fn run_case(
         })
         .collect();
     gpu::write_inputs(&directory, &application.inputs, &updates);
-    let (events, init_data) = support::run_cpp(name, capabilities, &case.words());
-    // Application UAVs need writable allocations in the Metal oracle.
-    let mut trace = String::new();
-    for name in [
-        "output",
-        "out-reactive",
-        "dilated-depth",
-        "dilated-motion-vectors",
-        "reconstructed-prev-nearest-depth",
-    ] {
-        let input = application.input(name);
-        let t = &input.texture;
-        trace += &json!([
-            "resource",
-            name,
-            FfxResourceType::Texture2D as u32,
-            input.format as u32,
-            t.width(),
-            t.height(),
-            1,
-            FFX_RESOURCE_USAGE_UAV,
-            FfxResourceInitDataType::Uninitialized as u32,
-            0,
-            0
-        ])
-        .to_string();
-        trace.push('\n');
-    }
-    for event in &events {
-        trace += &event.to_string();
-        trace.push('\n');
-    }
-    fs::write(directory.join("cpp.jsonl"), trace).unwrap();
-    for (name, bytes) in init_data {
-        fs::write(directory.join("inputs").join(format!("{name}.bin")), bytes).unwrap();
-    }
+    let events = write_cpp_trace(&directory, name, capabilities, &case, &application);
     let mut context = FfxFsr3UpscalerContext::default();
     ffx_fsr3_upscaler_context_create(
         &mut context,
@@ -514,7 +610,7 @@ fn run_case(
         }
     }
     // Normal wgpu math is diagnostic at these documented compiler/race
-    // boundaries. Each caller independently requires the aligned strict
+    // boundaries. Each caller independently requires the strict
     // accumulator controls, and the temporal suite requires exact strict
     // single-workgroup pyramid controls. Other outputs must remain exact.
     let comparison = compare::compare(&directory, FSR3UPSCALER.stages, &|d| {
@@ -523,7 +619,9 @@ fn run_case(
             "fsr3upscaler_accumulate" | "fsr3upscaler_accumulate_sharpen"
         ) && (d.resource == "output" || d.resource.starts_with("FSR3UPSCALER_InternalUpscaled"))
         {
-            return Ok("SDK-P22: checked separately with builtin-aligned strict compilation");
+            return Ok(
+                "SDK-P22/P39: checked separately against the corrected HLSL with strict compilation",
+            );
         }
         if d.stage == "fsr3upscaler_shading_change_pyramid" && d.resource == "FSR3UPSCALER_SpdMips"
         {
@@ -634,7 +732,20 @@ fn strict_pass(directory: &Path, selected: FfxFsr3UpscalerPass) -> compare::Comp
             )
             .replace("atomicStore(&rw_spd_global_atomic[0], 0u);", "");
     }
-    let [port, original] = pass::strict_variants(&FSR3UPSCALER, &pipeline, &source, &strict);
+    // Only the accumulators diverge by design. Keep the original SDK as
+    // the reference for every other pass and the independent flash repro.
+    const CORRECTED: sp_fidelity_oracle::Effect = sp_fidelity_oracle::Effect {
+        name: "fsr3upscaler-sdk-p39",
+        ..FSR3UPSCALER
+    };
+    let reference = if selected == FfxFsr3UpscalerPass::Accumulate as u32
+        || selected == FfxFsr3UpscalerPass::AccumulateSharpen as u32
+    {
+        &CORRECTED
+    } else {
+        &FSR3UPSCALER
+    };
+    let [port, original] = pass::strict_variants(reference, &pipeline, &source, &strict);
     gpu::link_case(directory, &strict, &["inputs", "wgpu-inputs"]);
     let trace = events
         .into_iter()
@@ -655,54 +766,9 @@ fn strict_pass(directory: &Path, selected: FfxFsr3UpscalerPass) -> compare::Comp
     comparison
 }
 
-/// Retain the raw strict result, then align the one evidenced Metal builtin
-/// distinction in a separate temporary emitted-MSL copy. Exports, vendor
-/// sources and runtime WGSL remain unchanged.
-fn aligned_accumulate(directory: &Path, selected: FfxFsr3UpscalerPass) -> compare::Comparison {
-    let raw = strict_pass(directory, selected);
-    println!("raw strict {}: {}", selected as u32, raw.summary());
-    let strict = directory.join(format!("strict-{}", selected as u32));
-    let aligned = directory.join(format!("builtin-aligned-{}", selected as u32));
-    let shaders = aligned.join("shaders");
-    for variant in fs::read_dir(strict.join("original")).unwrap() {
-        let variant = variant.unwrap().path();
-        let target = shaders.join(variant.file_name().unwrap());
-        fs::create_dir_all(&target).unwrap();
-        for file in fs::read_dir(variant).unwrap() {
-            let file = file.unwrap().path();
-            let target = target.join(file.file_name().unwrap());
-            if file.extension().is_some_and(|e| e == "metal") {
-                let source = fs::read_to_string(&file).unwrap();
-                fs::write(
-                    target,
-                    source.replace("fast::normalize(", "metal::normalize("),
-                )
-                .unwrap();
-            } else {
-                fs::copy(file, target).unwrap();
-            }
-        }
-    }
-    gpu::link_case(
-        &strict,
-        &aligned,
-        &["cpp.jsonl", "inputs", "wgpu-inputs", "wgpu"],
-    );
-    gpu::replay_strict(&aligned, &shaders, &aligned.join("metal-replay"));
-    let comparison = compare::compare(&aligned, FSR3UPSCALER.stages, &|_| {
-        Err("builtin-aligned strict compilation must match".into())
-    });
-    println!(
-        "{} (compiler-builtin-aligned): {}",
-        aligned.display(),
-        comparison.summary()
-    );
-    comparison
-}
-
 #[test]
 #[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
-fn all_passes_match_the_unchanged_hlsl_over_temporal_sequences() {
+fn all_passes_match_hlsl_references_over_temporal_sequences() {
     temporal_sequences(|fp16| gpu::Gpu::new(fp16, None), "");
 }
 
@@ -712,7 +778,7 @@ fn all_passes_match_the_unchanged_hlsl_over_temporal_sequences() {
 /// unchanged HLSL, each dump in the SDK's layout.
 #[test]
 #[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
-fn all_passes_match_the_unchanged_hlsl_over_temporal_sequences_on_the_core_resource_set() {
+fn all_passes_match_hlsl_references_over_temporal_sequences_on_the_core_resource_set() {
     temporal_sequences(gpu::Gpu::core, "-core");
 }
 
@@ -721,7 +787,7 @@ fn all_passes_match_the_unchanged_hlsl_over_temporal_sequences_on_the_core_resou
 /// formats, buffer atomics and two-dispatch SPD.
 #[test]
 #[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
-fn all_passes_match_the_unchanged_hlsl_over_temporal_sequences_on_the_sdk_formats_resource_set() {
+fn all_passes_match_hlsl_references_over_temporal_sequences_on_the_sdk_formats_resource_set() {
     temporal_sequences(gpu::Gpu::sdk_formats, "-sdk-formats");
 }
 
@@ -766,7 +832,7 @@ fn temporal_sequences(device: fn(bool) -> gpu::Gpu, suffix: &str) {
                 FfxFsr3UpscalerPass::Accumulate,
                 FfxFsr3UpscalerPass::AccumulateSharpen,
             ] {
-                let strict = aligned_accumulate(&directory, pass);
+                let strict = strict_pass(&directory, pass);
                 if !strict.accepted() {
                     failures.push(strict.summary());
                 }
@@ -884,7 +950,7 @@ fn serialized_luma_pyramid(directory: &Path) -> Option<compare::Comparison> {
 /// Accumulate and accumulate-sharpen supply the sixth key bit themselves.
 #[test]
 #[ignore = "needs Metal, clang++ and all 128 compiled FSR 3.1 shader variants"]
-fn all_meaningful_permutations_match_the_unchanged_hlsl() {
+fn all_meaningful_permutations_match_hlsl_references() {
     let mut failures = Vec::new();
     for fp16 in [false, true] {
         let gpu = gpu::Gpu::new(fp16, None);
@@ -916,7 +982,7 @@ fn all_meaningful_permutations_match_the_unchanged_hlsl() {
                 FfxFsr3UpscalerPass::Accumulate,
                 FfxFsr3UpscalerPass::AccumulateSharpen,
             ] {
-                let strict = aligned_accumulate(&directory, pass);
+                let strict = strict_pass(&directory, pass);
                 if !strict.accepted() {
                     failures.push(strict.summary());
                 }

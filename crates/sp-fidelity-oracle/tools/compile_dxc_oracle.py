@@ -150,6 +150,15 @@ EFFECTS.update(FRAMEGEN_EFFECTS)
 # the working copy of the SDK headers, never in vendor/. A corrected variant is
 # the reference for the corrected port; the unchanged ones reproduce the bug.
 CORRECTIONS = {
+    'fsr3upscaler': {
+        # Keep the SDK's history weights and variance radii. As in FSR2,
+        # clip each colour component independently (CONFORMANCE.md).
+        'SDK-P39': [('fsr3upscaler/ffx_fsr3upscaler_accumulate.h',
+                     'if (length(fTransformedHistoryColor)>1.f) {\n'
+                     '        const FfxFloat32x3 fClampedHistoryColor = normalize(fTransformedHistoryColor);',
+                     'if (any(abs(fTransformedHistoryColor) > 1.f)) {\n'
+                     '        const FfxFloat32x3 fClampedHistoryColor = clamp(fTransformedHistoryColor, -1.f, 1.f);')],
+    },
     'fsr2': {
         # Off-screen taps carry no rectification-box weight, as in
         # ffx_fsr3upscaler_upsample.h:611.

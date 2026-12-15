@@ -31,6 +31,10 @@ browser WebGPU on its core resource set; `shaders::ffx_get_upscaler_wgsl_source`
 assembles their passes for it. Forced wave64 is not supported. The upscaled output uses RGBA16F. The SDK's
 standalone generate-reactive host call remains a no-op; its GPU pass is ported.
 
+FSR3 limits history independently in each YCoCg channel to prevent flashes
+along stationary coloured edges. See [SDK-P39](CONFORMANCE.md#sdk-p39--fsr3-accumulate-couples-chroma-variance-into-linear-hdr-luma-in-rectifyhistory)
+for the difference from the original shader.
+
 ## Reflections denoiser
 
 AMD's SSSR calls this component after its ray intersection pass. A caller can

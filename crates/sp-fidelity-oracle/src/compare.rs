@@ -169,7 +169,8 @@ fn texture_bytes(shape: Shape, mip: u32) -> usize {
         * texel
 }
 
-fn half(bits: u16) -> f64 {
+/// Decode one binary16 channel of a pass dump.
+pub fn half(bits: u16) -> f64 {
     let exponent = i32::from((bits >> 10) & 0x1f);
     let mantissa = f64::from(bits & 0x3ff);
     let sign = if bits & 0x8000 != 0 { -1. } else { 1. };

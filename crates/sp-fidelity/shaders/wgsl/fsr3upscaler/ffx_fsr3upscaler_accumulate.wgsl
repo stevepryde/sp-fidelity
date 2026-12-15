@@ -58,27 +58,12 @@ fn RectifyHistory(params: AccumulationPassCommonParams, data: ptr<function, Accu
     var fClampedScaledBoxVec: FfxFloat32x3 = max(fScaledBoxVec, FfxFloat32x3(1.193e-7f, 1.193e-7f, 1.193e-7f));
     var fTransformedHistoryColor: FfxFloat32x3 = ((*data).fHistoryColor - (*data).clippingBox.boxCenter) / fClampedScaledBoxVec;
 
-    // SDK-P39: clamp luma (Y) independently of chroma (Co, Cg) in YCoCg.
-    // Upstream normalises all three channels together (`normalize(t)`), which
-    // couples tiny or zero chroma variance into uncompressed linear-HDR luma:
-    // on a flat-chroma or tinted dark surface beside a bright neutral HDR
-    // emitter, `t.yz` pushes `length(t) > 1` even when `t.x` lies well inside
-    // [-1, 1], shrinking `t.x` toward zero and pulling dark history straight
-    // up toward linear `boxCenter.x`. Clamping `t.x` to [-1, 1] and `t.yz` to
-    // the unit disk keeps AMD's variance radii `(1.7, 1.0, 1.0) * fBoxScale`
-    // while preventing chroma variance from displacing an in-range luma.
-    var fChromaLen: FfxFloat32 = length(fTransformedHistoryColor.yz);
-    if (abs(fTransformedHistoryColor.x) > 1.0f || fChromaLen > 1.0f) {
-        var fClampedChroma: FfxFloat32x2 = select(
-            fTransformedHistoryColor.yz,
-            fTransformedHistoryColor.yz / fChromaLen,
-            fChromaLen > 1.0f
-        );
-        var fClampedHistoryColor: FfxFloat32x3 = FfxFloat32x3(
-            clamp(fTransformedHistoryColor.x, -1.0f, 1.0f),
-            fClampedChroma.x,
-            fClampedChroma.y
-        );
+    // SDK-P39: one nearly constant axis can dominate the normalized distance.
+    // Projecting onto a sphere (or a chroma disk) then pulls unrelated axes
+    // toward the jittered box center. As in FSR2, clip each axis separately,
+    // retaining FSR3's own variance radii and history protection.
+    if (any(abs(fTransformedHistoryColor) > FfxFloat32x3(1.0f))) {
+        let fClampedHistoryColor = clamp(fTransformedHistoryColor, FfxFloat32x3(-1.0f), FfxFloat32x3(1.0f));
         var fFinalClampedHistoryColor: FfxFloat32x3 = (fClampedHistoryColor * fScaledBoxVec) + (*data).clippingBox.boxCenter;
 
         // Scale history color using rectification info, also using accumulation mask to avoid potential invalid color protection

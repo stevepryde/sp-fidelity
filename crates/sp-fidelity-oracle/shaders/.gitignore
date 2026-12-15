@@ -17,6 +17,7 @@
 /generated/fsr2-sdk-p35-sdk-p36-sdk-p37/
 
 # FSR3 upscaler host oracle variants.
+/generated/fsr3upscaler-sdk-p39/
 /generated/fsr3upscaler/options-*/
 !/generated/fsr3upscaler/options-0x05/
 !/generated/fsr3upscaler/options-0x06/

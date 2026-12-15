@@ -137,11 +137,16 @@ the crate.
 ## FSR3.1 exports
 
 From the oracle crate directory, export the full upscaler table and the
-optical-flow/frame-interpolation tables with the same pinned tools:
+optical-flow/frame-interpolation tables with the same pinned tools.
+The unmodified upscaler reproduces SDK-P39. The strict accumulate comparisons
+use a separate export with just the per-channel history correction.
 
 ```sh
 for o in $(seq 0 63) $(seq 128 191); do
   python3 tools/compile_dxc_oracle.py --effect fsr3upscaler --options "$o" \
+    --dxc ~/VulkanSDK/1.4.357.1/macOS/bin/dxc-3.7 --spirv-cross /opt/homebrew/bin/spirv-cross
+  python3 tools/compile_dxc_oracle.py --effect fsr3upscaler --options "$o" \
+    --correction SDK-P39 --pass-name fsr3upscaler_accumulate --pass-name fsr3upscaler_accumulate_sharpen \
     --dxc ~/VulkanSDK/1.4.357.1/macOS/bin/dxc-3.7 --spirv-cross /opt/homebrew/bin/spirv-cross
 done
 for o in 0 2 4 6; do

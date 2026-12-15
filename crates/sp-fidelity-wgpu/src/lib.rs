@@ -4516,6 +4516,25 @@ mod tests {
         // 0.05` of tonemapped `[7, 7, 7]` into `[0.03, 0.05, 0.08]`): no dark
         // pixel adjacent to the strip exceeds `0.25` linear on the hit frame,
         // while an equal-luminance chroma swap still rectifies on its frame.
+        let dark = [0.03, 0.05, 0.08, 1.0];
+        check_hdr_strip(dark, dark, [7.0, 7.0, 7.0, 1.0], [0.08, 0.05, 0.03, 1.0]);
+    }
+
+    #[test]
+    fn fsr3_rectify_history_does_not_pull_red_from_a_warm_strip_into_dark_history() {
+        // SDK-P39: both current colours have Cg = 0. One FP16 ULP
+        // of green in the preceding frame must not pull Co toward the strip.
+        // The final uniform colour changes Co at the same Y and Cg.
+        let gray = 1.0 / 32.0;
+        check_hdr_strip(
+            [gray, gray + 1.0 / 32768.0, gray, 1.0],
+            [gray, gray, gray, 1.0],
+            [4.0, 3.0, 2.0, 1.0],
+            [2.0 * gray, gray, 0.0, 1.0],
+        );
+    }
+
+    fn check_hdr_strip(dark: [f32; 4], background: [f32; 4], light: [f32; 4], warm: [f32; 4]) {
         use sp_fidelity::fsr3upscaler::*;
         let Some((device, queue)) = device() else {
             return;
@@ -4584,19 +4603,16 @@ mod tests {
         };
         let count = |size: FfxDimensions2D| (size.width * size.height) as usize;
         let read = wgpu::TextureUsages::TEXTURE_BINDING;
-        const DARK: [f32; 4] = [0.03, 0.05, 0.08, 1.0];
-        const LIGHT: [f32; 4] = [7.0, 7.0, 7.0, 1.0];
-        const WARM: [f32; 4] = [0.08, 0.05, 0.03, 1.0];
         let dark_color = tex(
             render,
             wgpu::TextureFormat::Rgba32Float,
             read,
-            bytemuck::cast_slice(&DARK.repeat(count(render))),
+            bytemuck::cast_slice(&dark.repeat(count(render))),
         );
         let strip_row = render.height / 2;
         let strip_pixels: Vec<f32> = (0..render.height)
             .flat_map(|y| {
-                let c = if y == strip_row { LIGHT } else { DARK };
+                let c = if y == strip_row { light } else { background };
                 c.repeat(render.width as usize)
             })
             .collect();
@@ -4610,7 +4626,7 @@ mod tests {
             render,
             wgpu::TextureFormat::Rgba32Float,
             read,
-            bytemuck::cast_slice(&WARM.repeat(count(render))),
+            bytemuck::cast_slice(&warm.repeat(count(render))),
         );
         // Far static surface at 200 m (reversed-Z infinite: near / 200).
         let depth = tex(
@@ -4645,12 +4661,12 @@ mod tests {
             i32::try_from(render.width).unwrap(),
             i32::try_from(display.width).unwrap(),
         );
-        // Settle history on DARK (frames 0..11) so `fAccumulation = 1.0` and
+        // Settle history on dark (frames 0..11) so `fAccumulation = 1.0` and
         // `fLumaInstabilityFactor = 0.0`. On frame 12, inject the 1-row HDR
         // strip with jitter y placing the strip row directly on display row 18
         // (`fSrcOutputPos.y = 18.5 * 24 / 36 = 12.333`, `fSrcUnjitteredPos.y =
         // 12.5 - jy`), maximising Gaussian weight `p ≈ 0.833`. On frame 13,
-        // switch the whole frame to WARM (equal-luma chroma swap).
+        // switch the whole frame to warm (equal-luma chroma swap).
         let mut hit_max_rgb = 0.0f32;
         let mut warm_centre = [0.0f32; 3];
         for frame in 0..14i32 {
@@ -4739,7 +4755,7 @@ mod tests {
                         hit_max_rgb = hit_max_rgb.max(rgb[0]).max(rgb[1]).max(rgb[2]);
                     }
                 } else {
-                    // Interior far from strip row: equal-luma chroma swap DARK -> WARM.
+                    // Interior far from strip row: equal-luma chroma swap dark -> warm.
                     warm_centre = pixel(display.width / 2, 4);
                 }
             } else {
@@ -4747,15 +4763,16 @@ mod tests {
             }
         }
         ffx_fsr3_upscaler_context_destroy(&mut context).unwrap();
+        eprintln!("SDK-P39 peak {hit_max_rgb}, hue change {warm_centre:?}");
         assert!(
             hit_max_rgb < 0.25,
             "SDK-P39: dark tinted surface beside 1-row HDR strip spiked to {hit_max_rgb:.4} \
              (expected < 0.25 under tonemapped accumulation without chroma-to-luma coupling)"
         );
         assert!(
-            (warm_centre[0] - WARM[0]).abs() < 0.01 && (warm_centre[2] - WARM[2]).abs() < 0.01,
+            (warm_centre[0] - warm[0]).abs() < 0.01 && (warm_centre[2] - warm[2]).abs() < 0.01,
             "equal-luminance chroma swap failed to rectify: got {warm_centre:?}, expected {:?}",
-            &WARM[..3]
+            &warm[..3]
         );
     }
 
