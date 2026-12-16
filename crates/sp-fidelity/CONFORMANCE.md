@@ -202,11 +202,21 @@ all 832 outputs exactly. Six temporal scenarios add 932 ordinary outputs
 sampling was also independently bitexact before rectification. These controls
 do not edit the vendored HLSL, exported oracle shaders, or runtime WGSL.
 
-Since SDK-P39, the ordinary replay still uses unmodified AMD HLSL. Strict
-accumulation replays use the separate SDK-P39 + SDK-P40 HLSL export for both the
-standard and sharpened passes. The per-channel clamp removes the normalisation
-that required builtin alignment. Strict comparisons still require exact output
-with the two reciprocal folds. All other passes retain their original references.
+Ordinary replay uses unmodified AMD HLSL. Both strict accumulation
+passes, stationary luma history and the padded depth control use a separate
+SDK-P39 through SDK-P45 export. The per-channel clamp removes the
+normalisation that required builtin alignment. Strict comparisons still require exact
+output with the two reciprocal folds. Other passes retain their original
+references.
+
+After SDK-P45 the 64-context sweep matched 9,568 of 10,368 ordinary
+outputs exactly. Across the SDK, SDK-formats and core sets, the 18
+temporal scenarios matched 2,610 of 2,796. Differences were confined
+to the declared corrections and SDK-P14/P22 diagnostics. All 64 depth
+images that differed from the original matched corrected HLSL byte for
+byte. All 2,131 strict snapshots matched (832 permutation and 234 temporal
+accumulator outputs, 405 prepare-input, 180 stationary luma history and
+instability, 270 luminance and 210 shading-pyramid snapshots).
 
 A one-workgroup shading-pyramid control compares all 35 mip snapshots exactly
 in each precision with strict compilation. Normal Metal fast math can change
@@ -972,10 +982,10 @@ directly into linear-HDR luma:
 The first correction isolated Y but still normalised Co and Cg together.
 A nearly constant Cg can therefore pull an in-range Co toward the current
 mean. On a warm edge this adds red to a dark pixel as jitter changes coverage.
-The port now clips each component of `t` to `[-1, 1]` independently, as FSR2
-does, keeping FSR3's variance radii `(1.7, 1.0, 1.0) * fBoxScale` and its
-lock and luma-instability protection. A constant axis can still reject its own
-history on a real colour change.
+The port clips each axis independently to the box centre ± its scaled
+radius, as in FSR2, retaining lock and luma-instability protection.
+SDK-P43 below supersedes the original anisotropic radii. A constant axis
+can still reject its own history on a real colour change.
 
 Evidence. `sp-fidelity-wgpu`'s
 `fsr3_rectify_history_does_not_amplify_dark_tinted_surface_beside_hdr_strip`
@@ -1003,7 +1013,7 @@ that red difference under independent channel clipping.
 The backend test
 `fsr3_rectify_history_does_not_pull_red_from_a_warm_strip_into_dark_history`
 runs the perturbed case. The chroma disk alone gave a peak of 0.88672 on
-row 18. Independent clipping gives 0.05170, below the same 0.25 bound, and
+row 18. Independent clipping gives 0.05167, below the same 0.25 bound, and
 resolves the following equal-luma colour change to [0.0625, 0.03125, 0].
 The neutral-strip case above still peaks at 0.10327.
 
@@ -1033,6 +1043,230 @@ history, uniform footprints and rejected samples gain no extra protection.
 The calculation needs no additional textures or buffers. Unmarked changes
 in high-contrast regions can take longer to settle. The strict
 comparison uses a separately corrected HLSL export for both accumulators.
+
+### SDK-P41 — FSR3 history at the viewport edge (U-39)
+
+In AMD's `ffx_fsr3upscaler_sample.h:521–536,590–617`, both `ClampCoord`
+overloads exclude the outer row and column. The sampling macros take the
+fraction before clamping the base, and the half version also permits a
+base equal to the size. At the first centre the unit-weight tap reads
+texel 1 instead of 0. A quarter pixel outside that centre, the negative
+coordinate contributes a spurious fraction of 0.75.
+
+Clamp the continuous coordinate before taking its floor and fraction,
+then clamp every tap to the inclusive range 0 through size minus one.
+The oracle's `history_preserves_pixel_centres_and_viewport_edges` invokes
+both WGSL samplers on an 8×8 viewport of one-based x, y and their squares.
+The old first value was 2 instead of 1. All 256 RGBA results (centres and
+outward quarter-pixel border shifts in both precisions) now agree within
+1/4096 relative error.
+
+The FP16 path in AMD's `ffx_fsr3upscaler_reproject.h` uses the current
+upscale size on the previous frame's texture. On growth from 16 to 17
+columns at UV 16.5/17 the GPU probe read black padding. Both paths now
+use the previous size and recover the last valid texel (0.5).
+
+### SDK-P42 — FSR3 luma history uses an unjittered grid (U-49)
+
+AMD's `ffx_fsr3upscaler_luma_instability.h:76–113` samples current luma
+at UV plus jitter before storing at the unjittered pixel. Adding previous
+jitter when retrieving that history moves all older samples even at zero
+motion. Reproject the stored grid by motion alone. The shading-change
+pyramid still reads the original jittered luma surfaces.
+
+In `stationary_filaments_and_affine_luma`, the C++ host and unchanged
+HLSL carry independent history on Metal. Quality at 16×12 → 24×18,
+reversed infinite depth 0.025, zero motion, no masks, unit exposure and
+a grey ramp of 1/16 + x/64 isolate the coordinate system. For each age
+the analytic sample position is the pixel centre clamped to that phase's
+first and last input sample. Over the second 18-phase cycle the maximum
+relative errors by age were 0.000919, 0.097222, 0.097222 and 0.131944
+in the original. All four now peak at 0.000919, below 1/1024.
+
+### SDK-P43 — FSR3 single-hue HDR filaments (U-48)
+
+The original ellipsoid in `ffx_fsr3upscaler_accumulate.h:56–68` keeps
+a single-hue ray collinear but has the SDK-P39 coupling defect. The port's
+independent clamp exposed a different defect by retaining AMD's 1.7×
+luma multiplier. For samples k·d, each varying channel's standard
+deviation scales with |d|. Unequal multipliers clip the channels at
+different k, sometimes driving blue below zero. Use FSR2's common
+variance scale on all three axes, retaining FSR3's box scale, locks,
+instability and blend weights.
+
+Independent YCoCg bounds can still manufacture a negative RGB channel
+when colours differ. Bound the clipped candidate by the linear RGB
+extrema of the same nine taps before applying history protection. On
+a single ray these bounds correspond to the same interval of k on all
+axes. The GPU probe uses Native AA, zero jitter, 4 m depth, unit exposure,
+full accumulation, a [4.03125, 0.03125, 0.03125] centre, eight grey
+neighbours at 1.53125 and history [3.875, 1.75, 0.125]. Resolved blue
+before the final nonnegative clamp rose from −0.04536 to 0.06049,
+above the lowest observed blue of 0.03125.
+
+Apply both boxes before deciding whether to blend. Restricting RGB
+clipping to history outside the YCoCg box makes a tiny change on a
+constant axis switch an unrelated channel's clipping on or off. With a
+[4, 3, 2] centre and eight [2, 2, 2] neighbours, changing history from
+[3, 3, 3] to [3, 3.001953125, 3] made resolved HDR blue jump from
+2.98184 to 2.31988. Both now give 2.31988 in HDR and 2.31844 in SDR.
+If neither box clips the sample, use the original history without a
+round trip through RGB.
+
+At the Quality settings of SDK-P42 the oracle samples two crossing 8:4:1
+filaments (red 256 over 1/64, widths 0.5 and 0.25 render pixels).
+The previous port had zero blue and normalised hue error 0.15242 at
+tick 4. Over 36 frames the corrected peak is 0.000258, below 1/1024,
+with minimum channel 0.001952. Original HLSL peaked at 0.000427.
+The existing dark-surface and warm-strip controls peak at 0.10327
+and 0.05167 and still reject the following equal-luma chroma change.
+
+**Width remains unresolved.** Integrating red after the SDK's RGB
+tonemap, subtracting the background and dividing by the full contrast
+along the first row and column gives ideal widths 0.75 and 0.375 pixels.
+Maximum absolute errors on ticks 18–35 were 1.182/1.387 in original HLSL,
+0.332/0.361 in the previous port and 0.131/0.201 now. Both exceed
+1.5/18 pixels. The test requires each error to beat both the original
+and complete disappearance. On a miss the entire footprint can be
+background, so variance and SDK-P40 contrast vanish. A surviving lock or
+luma instability can still protect history. With enough valid history,
+`ComputeLumaInstabilityFactor` accepts an older sample whose difference
+from current luma has the same sign as the most recent difference and
+whose `MinDividedByMax` similarity is higher. An exact repeat is
+unnecessary. At this 4 m depth the settled box scale is 1.9. On a hit
+the jitter phase changes both the box and the current Lanczos weight.
+A miss can have identical colour, depth and motion to an unmarked
+departure.
+
+For 18 subsequent background frames the corrected peak red excess was
+below unchanged HLSL on every frame (4.590 → 0.713 vs 42.141 → 1.403).
+The brighter crossing also leaves more absolute residual than the previous
+hue-distorted port (4.590 vs 2.537 on the first miss, 3.721 vs 2.156 on
+the fourth). Replacing lock decay with FSR2's weight-based lifetime
+worsened width errors to 0.241/0.354. A common 1.7× radius gave
+0.646/0.327. Neither experiment is retained.
+
+### SDK-P44 — FSR3 reference Lanczos and fixed tap loops
+
+For distances 1+t, t, 1−t and 2−t in AMD's `Lanczos2`, let
+s = sin(πt/2), c = cos(πt/2). The four products of sincs are
+(−c, s, c, −s) times 4sc/π² divided by the respective squared distances.
+Reflect phases above 0.5 and reverse the taps to avoid cancellation at 1.
+The reference filter uses degree-9 sine and degree-8 cosine Taylor
+polynomials on the whole interval [0, π/4]. This avoids a small-angle
+cutoff and device-dependent trigonometric accuracy at the reflection
+boundary. The first omitted terms bound the mathematical errors by
+1.76×10⁻⁹ and 2.47×10⁻⁸ before FP32 rounding. At π/4 the two series
+differ by 0.382 FP32 ULP in real arithmetic. The M5 probe measured
+0.70710677 for both and 0.5731592 for each central tap. Other backends
+can round differently. The probe also covers t = 2⁻¹⁴. A nonpositive
+weight sum falls back to the nearest cardinal tap.
+
+The corrected HLSL marks the angle square and both series `precise`.
+Without it, DXC rewrote (πt/2)² as 2.4674012660980225 × t² and folded
+that constant into the highest coefficients. Disabling contraction in
+Metal cannot undo these earlier changes. Replaying the same five affected
+captures with the original evaluation order eliminated all 13 differing
+snapshots without a tolerance or a runtime shader change.
+
+AMD's `ffx_fsr3upscaler_sample.h:313–328` filters rows in half precision.
+For horizontal phase 1−2⁻¹¹, the previous port's half weight sum rounded
+to 0.99951171875. Dividing a 65504 tap by that sum can overflow before
+the vertical filter. The GPU impulse [0, 0, 65504, 0] on four consecutive
+rows at vertical phase 0.5 returned zero. It now returns 65504. Only the
+unmodified RGBA16F texture taps use half storage on the half path.
+Both paths normalise weights once per axis and perform both filtering
+steps in FP32, narrowing the result only after deringing.
+
+The GPU probe compares 1,024 phases × four shared FP32 taps against
+the original double-sinc expression evaluated in f64. Absolute errors
+stay within four FP32 epsilons on M5. The separate SDK `Lanczos2Approx`
+is cardinal in real arithmetic, (1−x²)(1−x²/4)³, but over the same phases
+its maximum affine-ramp error rises from 0.03173 to
+0.09605 texels. The SDK's 128-entry linearly sampled SNORM LUT gives
+0.03357 and a nonzero weight of about 0.0000763 at distance one.
+The existing SDK permutation selection stays intact.
+
+SDK-P26 now expands the fixed tap loops in input preparation, both shading
+passes, reactivity, instability and upsampling. The four central deringing
+taps reduce directly. The five sorted shading samples advance by shifting
+vectors, preserving AMD's comparison of the *updated* first head when
+advancing the second. The fifth element fills the tail. No dynamic array
+index is needed. Current and prior luma retain their epsilon floors after
+removing the identity power in `ffx_fsr3upscaler_common.h:53`. Only
+loads already clamped to the active viewport omit their extra bounds test.
+The reactive mask may be smaller. Clamp its load to the physical extent
+and select zero outside it, preserving the SDK's zero-fill behaviour.
+
+### SDK-P45 — FSR3 depth reconstruction in partial workgroups
+
+`ffx_fsr3upscaler_prepare_inputs.h:137–151` processes all invocations of
+the last 8×8 workgroup. Even with an in-bounds destination check, a
+motion vector from allocation padding can scatter a depth back onto the
+active image. Reject source positions outside the render size before
+finding depth extents. In `padding_cannot_occlude_the_last_active_column`
+the active area is 9×8 within 16×8. Column 9 moves one pixel left.
+Unchanged HLSL and the previous port both wrote the padding's inverted
+depth 0.9 to column 8. The corrected port retains 0.25 on all eight rows.
+All five prepare-input snapshots match the corrected HLSL exactly.
+For partial workgroups, any depth difference from the unchanged shader
+requires a strict prepare-input replay. The entire reconstructed depth
+image from ordinary wgpu execution must also match the corrected HLSL
+byte for byte.
+
+### FSR3 upscaler performance on Apple M5 Metal
+
+`cargo run -p sp-fidelity-wgpu --release
+--example upscaler_timing`, SDK set with subgroups, texture atomics and
+FP16. Same synthetic noisy HDR frame, depth edges, small motion, masks and
+1920×1080 maximum allocations on `bd324c8` and the revised port. Median
+GPU timestamp pairs over 40 frames after eight warmups, in milliseconds.
+Totals sum unrounded pass medians. They exclude clears and transfers.
+
+| Pass | Quality 1280×720 before | After | NativeAA 1920×1080 before | After |
+|---|---:|---:|---:|---:|
+| PrepareInputs | 0.481 | 0.215 | 1.042 | 0.461 |
+| LumaPyramid | 0.047 | 0.042 | 0.079 | 0.072 |
+| ShadingChangePyramid | 0.529 | 0.163 | 1.137 | 0.340 |
+| ShadingChange | 0.024 | 0.015 | 0.055 | 0.030 |
+| PrepareReactivity | 0.685 | 0.233 | 1.531 | 0.531 |
+| LumaInstability | 0.079 | 0.072 | 0.153 | 0.147 |
+| Accumulate | 2.880 | 0.952 | 3.015 | 0.982 |
+| Total | 4.726 | 1.692 | 7.012 | 2.563 |
+
+Intermediate Quality/NativeAA medians in ms. Unrolling alone gave
+2.243/3.167 total. Removing redundant bounds checks took accumulation
+from 1.435/1.455 to 1.308/1.338. Shared horizontal weights and direct
+deringing gave 0.958/0.985 for reference, 0.823/0.847 for LUT and
+0.801/0.829 for polynomial, before simplifying reference trigonometry.
+Removing the identity power alone made no measurable difference on M5.
+Shifting the sorted samples took shading-change pyramid from 0.175/0.360
+to 0.165/0.341. With FP32 filtering and RGB bounds, keeping the original
+texels in RGBA16F took accumulation from 0.982/1.011 to 0.959/0.992.
+Selecting zero for out-of-range mask taps took prepare-reactivity from
+0.278/0.638 to 0.236/0.535. Clamped depth loads took prepare-inputs
+from 0.213/0.462 to 0.211/0.458. The continuous dual clamp and Taylor
+evaluation together took accumulation from 0.959/0.991 to 0.952/0.982,
+a small change within normal timing variation. Timings do not measure
+physical spills.
+
+The wgpu backend keeps two clear groups keyed by texture, column layout
+and exact colour bits. Pruning before releasing external handles keeps
+the shared depth transfers across registrations. The upload pool unmaps
+chunks before encoder return and only reuses successful asynchronous
+write mappings after submission. Cancelling a pending remap on M5 caused
+one replacement allocation. The next two 16-byte GPU copies returned the
+expected data and shared that replacement.
+
+Temporary instrumentation measured zero steady-state GPU resource
+allocations (buffers, views and bind groups) on all three resource sets
+at both resolutions. Each run used one upload buffer, submitting and
+reading back each frame before the next. More submissions in flight may
+require more chunks. CPU heap allocations remain. wgpu boxes the mapping
+callback and its WebGPU backend uses a temporary `Vec` for mapped writes.
+Median CPU time from encoder setup through encoder return (including the
+observer, excluding submission and readback) went from 47.7/47.8 to
+39.0/37.9 µs.
 
 ### SDK-P14 — SPD hand-off between workgroups
 

@@ -84,37 +84,28 @@ fn ComputeMinimumDifference(iPxPos: FfxInt32x2, fSet0_: SampleSet, fSet1_: Sampl
     var fSet0 = fSet0_;
     var fSet1 = fSet1_;
     var fMinDiff: FfxFloat32 = FSR3UPSCALER_FP16_MAX - 1;
-    var a: FfxInt32 = 0;
-    var b: FfxInt32 = 0;
+    SortSet(&fSet0);
+    SortSet(&fSet1);
 
-    SortSet(&(fSet0));
-    SortSet(&(fSet1));
-
-    var fMax: FfxFloat32 = min(fSet0.fSamples[SHADING_CHANGE_SET_SIZE-1], fSet1.fSamples[SHADING_CHANGE_SET_SIZE-1]);
-
-    if (fMax > FSR3UPSCALER_FP32_MIN) {
-
-        
-        for (var i: FfxInt32 = 0; i < SHADING_CHANGE_SET_SIZE && (fMinDiff < FSR3UPSCALER_FP16_MAX); i++) {
-
-            var fDiff: FfxFloat32 = fSet0.fSamples[a] - fSet1.fSamples[b];
-
-            if (abs(fDiff) > FSR3UPSCALER_FP16_MIN) {
-
-                fDiff = sign(fDiff) * (1.0f - MinDividedByMax_f32_f32(fSet0.fSamples[a], fSet1.fSamples[b]));
-
-                fMinDiff = select(fMinDiff, fDiff, (abs(fDiff) < abs(fMinDiff)));
-
-                a += FfxInt32(fSet0.fSamples[a] < fSet1.fSamples[b]);
-                b += FfxInt32(fSet0.fSamples[a] >= fSet1.fSamples[b]);
+    // Shift the sorted heads instead of dynamically indexing private arrays.
+    // The SDK tests the *updated* first head when advancing the second.
+    let endA = fSet0.fSamples[4];
+    let endB = fSet1.fSamples[4];
+    var a = FfxFloat32x4(fSet0.fSamples[0], fSet0.fSamples[1], fSet0.fSamples[2], fSet0.fSamples[3]);
+    var b = FfxFloat32x4(fSet1.fSamples[0], fSet1.fSamples[1], fSet1.fSamples[2], fSet1.fSamples[3]);
+    if (min(endA, endB) > FSR3UPSCALER_FP32_MIN) {
+        FFX_UNROLL
+        for (var i: FfxInt32 = 0; i < SHADING_CHANGE_SET_SIZE; i++) {
+            let delta = a.x - b.x;
+            if (!(abs(delta) > FSR3UPSCALER_FP16_MIN)) {
+                return 0.0f;
             }
-            else
-            {
-                fMinDiff = FSR3UPSCALER_FP16_MAX;
-            }
+            let diff = sign(delta) * (1.0f - MinDividedByMax_f32_f32(a.x, b.x));
+            fMinDiff = select(fMinDiff, diff, abs(diff) < abs(fMinDiff));
+            a = select(a, FfxFloat32x4(a.yzw, endA), a.x < b.x);
+            b = select(b, FfxFloat32x4(b.yzw, endB), a.x >= b.x);
         }
     }
-
     return fMinDiff * FfxFloat32(fMinDiff < (FSR3UPSCALER_FP16_MAX - 1));
 }
 
@@ -125,10 +116,10 @@ fn GetCurrentLumaBilinearSamples(fUv: FfxFloat32x2) -> SampleSet
 
     var fSet: SampleSet ;
 
+    FFX_UNROLL
     for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < SHADING_CHANGE_SET_SIZE; iSampleIndex++) {
         var iSamplePos: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(iBasePos, iSampleOffsets[iSampleIndex], RenderSize());
         fSet.fSamples[iSampleIndex] = LoadCurrentLuma(FfxUInt32x2(iSamplePos)) * Exposure();
-        fSet.fSamples[iSampleIndex] = pow(fSet.fSamples[iSampleIndex], fShadingChangeSamplePow);
         fSet.fSamples[iSampleIndex] = max(fSet.fSamples[iSampleIndex], FSR3UPSCALER_EPSILON);
     }
 
@@ -154,11 +145,11 @@ fn GetPreviousLumaBilinearSamples(fUv: FfxFloat32x2, fMotionVector: FfxFloat32x2
 
         var iBasePos: FfxInt32x2 = FfxInt32x2(floor(fReprojectedUv * FfxFloat32x2(PreviousFrameRenderSize())));
 
+        FFX_UNROLL
         for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < SHADING_CHANGE_SET_SIZE; iSampleIndex++) {
 
             var iSamplePos: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(iBasePos, iSampleOffsets[iSampleIndex], PreviousFrameRenderSize());
             data.fSet.fSamples[iSampleIndex] = LoadPreviousLuma(FfxUInt32x2(iSamplePos)) * DeltaPreExposure() * Exposure();
-            data.fSet.fSamples[iSampleIndex] = pow(data.fSet.fSamples[iSampleIndex], fShadingChangeSamplePow);
             data.fSet.fSamples[iSampleIndex] = max(data.fSet.fSamples[iSampleIndex], FSR3UPSCALER_EPSILON);
         }
     }

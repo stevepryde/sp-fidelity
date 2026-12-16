@@ -53,10 +53,18 @@ Add the crates.io dependencies:
 
 ```toml
 [dependencies]
-sp-fidelity = "0.3.7"
-sp-fidelity-wgpu = "0.3.7"
+sp-fidelity = "0.3.8"
+sp-fidelity-wgpu = "0.3.8"
 wgpu = "30.0.1"
 ```
+
+0.3.8 cuts FSR3 upscaling GPU time by ~64% on Metal (unrolling fixed tap loops,
+analytic polynomial Lanczos2 history weights, removing no-op powers and
+redundant bounds checks), reuses clear bind groups and constant upload staging
+buffers in the wgpu backend for zero steady-state GPU resource allocations, and
+fixes FSR3 viewport border reprojection, prior luma history jitter drift, and
+single-hue HDR filament colour shifts with linear RGB bounds. No application
+changes are needed.
 
 0.3.7 reduces flicker on thin, high-contrast edges during FSR3 upscaling.
 When a new sample carries little weight, it can no longer discard most of

@@ -313,9 +313,7 @@ fn SampleSPDMipLevel(fUV: FfxFloat32x2, mipLevel: FfxUInt32) -> FfxFloat32x2
 
 fn LoadInputDepth(iPxPos: FfxUInt32x2) -> FfxFloat32
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxPos), textureDimensions(r_input_depth))) {
-        return FfxFloat32(0);
-    }
+    // The caller clamps the position to the active viewport.
     return textureLoad(r_input_depth, iPxPos, 0).x;
 }
 
@@ -330,10 +328,10 @@ fn SampleInputDepth(fUV: FfxFloat32x2) -> FfxFloat32
 
 fn LoadReactiveMask(iPxPos: FfxUInt32x2) -> FfxFloat32
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxPos), textureDimensions(r_reactive_mask))) {
-        return FfxFloat32(0);
-    }
-    return textureLoad(r_reactive_mask, iPxPos, 0).x * cbFSR3Upscaler.fReactivenessScale;
+    // Even a 1×1 mask must return zero outside its own extent.
+    let size = textureDimensions(r_reactive_mask);
+    let value = textureLoad(r_reactive_mask, min(iPxPos, size - 1u), 0).x;
+    return select(0.0f, value * cbFSR3Upscaler.fReactivenessScale, all(iPxPos < size));
 }
 
 fn GetReactiveMaskResourceDimensions() -> FfxInt32x2
@@ -411,9 +409,7 @@ fn LoadInputMotionVector(iPxDilatedMotionVectorPos: FfxUInt32x2) -> FfxFloat32x2
 
 fn LoadHistory(iPxHistory: FfxUInt32x2) -> FfxFloat32x4
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxHistory), textureDimensions(r_internal_upscaled_color))) {
-        return FfxFloat32x4(0);
-    }
+    // All taps are clamped to the active viewport before this load.
     return textureLoad(r_internal_upscaled_color, iPxHistory, 0);
 }
 
@@ -617,9 +613,7 @@ fn StoreFarthestDepthMip1(iPxPos: FfxUInt32x2, fDepth: FfxFloat32)
 
 fn LoadCurrentLuma(iPxPos: FfxUInt32x2) -> FfxFloat32
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxPos), textureDimensions(r_current_luma))) {
-        return FfxFloat32(0);
-    }
+    // All taps are clamped to the active viewport before this load.
     return textureLoad(r_current_luma, iPxPos, 0).x;
 }
 
@@ -665,9 +659,7 @@ fn StoreLumaInstability(iPxPos: FfxUInt32x2, fLumaInstability: FfxFloat32)
 
 fn LoadPreviousLuma(iPxPos: FfxUInt32x2) -> FfxFloat32
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxPos), textureDimensions(r_previous_luma))) {
-        return FfxFloat32(0);
-    }
+    // All taps are clamped to the active viewport before this load.
     return textureLoad(r_previous_luma, iPxPos, 0).x;
 }
 
@@ -723,9 +715,7 @@ fn StoreNewLocks(iPxPos: FfxUInt32x2, newLock: FfxFloat32)
 
 fn LoadReconstructedPrevDepth(iPxPos: FfxUInt32x2) -> FfxFloat32
 {
-    if (ffxWgslOutside(FfxInt32x2(iPxPos), textureDimensions(r_reconstructed_previous_nearest_depth))) {
-        return FfxFloat32(0);
-    }
+    // The caller clamps the position to the active viewport.
     return bitcast<FfxFloat32>(textureLoad(r_reconstructed_previous_nearest_depth, iPxPos, 0).x);
 }
 #endif

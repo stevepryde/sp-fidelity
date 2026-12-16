@@ -31,10 +31,10 @@ struct LumaInstabilityFactorData
 fn ComputeLumaInstabilityFactor(data_: LumaInstabilityFactorData, fCurrentFrameLuma: FfxFloat32, fFarthestDepthInMeters: FfxFloat32) -> LumaInstabilityFactorData
 {
     var data: LumaInstabilityFactorData = data_;
-    var N_MINUS_1: FfxInt32 = 0;
-    var N_MINUS_2: FfxInt32 = 1;
-    var N_MINUS_3: FfxInt32 = 2;
-    var N_MINUS_4: FfxInt32 = 3;
+    const N_MINUS_1: FfxInt32 = 0;
+    const N_MINUS_2: FfxInt32 = 1;
+    const N_MINUS_3: FfxInt32 = 2;
+    const N_MINUS_4: FfxInt32 = 3;
 
     var fLumaInstability: FfxFloat32 = 0.0f;
     var fDiffs0: FfxFloat32 = (fCurrentFrameLuma - data.fLumaHistory[N_MINUS_1]);
@@ -43,6 +43,7 @@ fn ComputeLumaInstabilityFactor(data_: LumaInstabilityFactorData, fCurrentFrameL
     var fMaxSimilarity: FfxFloat32 = fSimilarity0;
 
     if (fSimilarity0 < 1.0f) {
+        FFX_UNROLL
         for (var i: FfxInt32 = N_MINUS_2; i <= N_MINUS_4; i++) {
             var fDiffs1: FfxFloat32 = (fCurrentFrameLuma - data.fLumaHistory[i]);
             var fSimilarity1: FfxFloat32 = MinDividedByMax_f32_f32(fCurrentFrameLuma, data.fLumaHistory[i]);
@@ -78,8 +79,8 @@ fn LumaInstability(iPxPos: FfxInt32x2)
     var fDilatedMotionVector: FfxFloat32x2 = LoadDilatedMotionVector(FfxUInt32x2(iPxPos));
     var fUv: FfxFloat32x2 = (FfxFloat32x2(iPxPos) + 0.5f) / FfxFloat32x2(RenderSize());
     var fUvCurrFrameJittered: FfxFloat32x2 = fUv + Jitter() / FfxFloat32x2(RenderSize());
-    var fUvPrevFrameJittered: FfxFloat32x2 = fUv + PreviousFrameJitter() / FfxFloat32x2(PreviousFrameRenderSize());
-    var fReprojectedUv: FfxFloat32x2 = fUvPrevFrameJittered + fDilatedMotionVector;
+    // SDK-P42: the stored history already undid its frame's jitter.
+    let fReprojectedUv = fUv + fDilatedMotionVector;
 
     if (IsUvInside(fReprojectedUv))
     {

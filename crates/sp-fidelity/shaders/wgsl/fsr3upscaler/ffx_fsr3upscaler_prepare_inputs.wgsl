@@ -37,6 +37,7 @@ fn ReconstructPrevDepth(iPxPos: FfxInt32x2, fDepth: FfxFloat32, fMotionVector_: 
 
     // Project current depth into previous frame locations.
     // Push to all pixels having some contribution if reprojection is using bilinear logic.
+    FFX_UNROLL
     for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < 4; iSampleIndex++) {
         
         var iOffset: FfxInt32x2 = bilinearInfo.iOffsets[iSampleIndex];
@@ -78,18 +79,20 @@ fn FindDepthExtents(iPxPos: FfxInt32x2) -> DepthExtents
     // pull out the depth loads to allow SC to batch them
     var depth: array<FfxFloat32, 9> ;
     var iSampleIndex: FfxInt32 = 0;
-    
+
+    FFX_UNROLL
     for (iSampleIndex = 0; iSampleIndex < iSampleCount; iSampleIndex++) {
 
         var iPos: FfxInt32x2 = iPxPos + iSampleOffsets[iSampleIndex];
-        depth[iSampleIndex] = LoadInputDepth(FfxUInt32x2(iPos));
+        depth[iSampleIndex] = LoadInputDepth(FfxUInt32x2(clamp(iPos, vec2i(0), RenderSize() - 1)));
     }
 
     // find closest depth
     extents.fNearestCoord   = iPxPos;
     extents.fNearest        = depth[0];
     extents.fFarthest       = depth[0];
-    
+
+    FFX_UNROLL
     for (iSampleIndex = 1; iSampleIndex < iSampleCount; iSampleIndex++) {
 
         var iPos: FfxInt32x2 = iPxPos + iSampleOffsets[iSampleIndex];
@@ -143,6 +146,12 @@ fn GetCurrentFrameLuma(iPxPos: FfxInt32x2) -> FfxFloat32
 
 fn PrepareInputs(iPxPos: FfxInt32x2)
 {
+    // SDK-P45: a motion vector in allocation padding could scatter depth
+    // back into the last valid column or row of the previous frame.
+    if (!IsOnScreen_i32x2_i32x2(iPxPos, RenderSize())) {
+        return;
+    }
+
     var depthExtents: DepthExtents = FindDepthExtents(iPxPos);
     var fDilatedMotionVector: FfxFloat32x2 = DilateMotionVector(iPxPos, depthExtents);
 

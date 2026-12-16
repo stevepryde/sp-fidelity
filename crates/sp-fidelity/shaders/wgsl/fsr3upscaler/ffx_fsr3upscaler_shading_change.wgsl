@@ -35,7 +35,7 @@ fn ComputeShadingChangeLuma(iPxPos: FfxInt32x2, fUv: FfxFloat32x2, iCurrentSize:
 
     var fMipUv: FfxFloat32x2 = ClampUv(fUv, ShadingChangeRenderSize(), GetSPDMipDimensions(0));
 
-    
+    FFX_UNROLL
     for (var iMipLevel: FfxInt32 = iShadingChangeMipStart; iMipLevel < s_MipLevelsToUse; iMipLevel++) {
 
         var fSample: FfxFloat32x2 = SampleSPDMipLevel(fMipUv, FfxUInt32(iMipLevel));
@@ -57,7 +57,8 @@ fn ShadingChange(iPxPos: FfxInt32x2)
 
         var fScale: FfxFloat32 = 1.0f + FfxFloat32(iShadingChangeMipStart / s_MipLevelsToUse);
         var fShadingChange: FfxFloat32 = 0.0f;
-        
+
+        FFX_UNROLL
         for (var iMipLevel: FfxInt32 = iShadingChangeMipStart; iMipLevel < s_MipLevelsToUse; iMipLevel++)
         {
             if (info.fSamples[iMipLevel] > 0) {

@@ -75,7 +75,6 @@ fn buffer_backed_atomic_texture_preserves_every_add_across_registrations() {
         spd_epilogue: None,
         layout,
         entries: HashMap::from([(64, entry)]),
-        constant_sizes: HashMap::new(),
         constants: Vec::new(),
         samplers: Vec::new(),
         grid_group: None,

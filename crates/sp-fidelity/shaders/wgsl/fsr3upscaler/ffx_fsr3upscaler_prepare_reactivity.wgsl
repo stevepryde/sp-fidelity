@@ -37,13 +37,14 @@ fn ComputeDisocclusions(fUv: FfxFloat32x2, fMotionVector_: FfxFloat32x2, fCurren
     var fWeightSum: FfxFloat32 = 0.0f;
     var bPotentialDisocclusion: FfxBoolean = true;
 
-    for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < 4 && bPotentialDisocclusion; iSampleIndex++)
+    FFX_UNROLL
+    for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < 4; iSampleIndex++)
     {
 
         var iOffset: FfxInt32x2 = bilinearInfo.iOffsets[iSampleIndex];
         var iSamplePos: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(bilinearInfo.iBasePos, iOffset, FfxInt32x2(RenderSize()));
 
-        if (IsOnScreen_i32x2_i32x2(iSamplePos, RenderSize())) {
+        if (bPotentialDisocclusion) {
             var fWeight: FfxFloat32 = bilinearInfo.fWeights[iSampleIndex];
             if (fWeight > fReconstructedDepthBilinearWeightThreshold) {
 
@@ -95,11 +96,11 @@ fn ComputeMotionDivergence(fUv: FfxFloat32x2, fMotionVector: FfxFloat32x2, fCurr
 fn DilateReactiveMasks(iPxPos: FfxInt32x2, fUv: FfxFloat32x2) -> FfxFloat32
 {
     var fDilatedReactiveMasks: FfxFloat32 = 0.0f;
-    
-    
-    for (var y: FfxInt32 = -1; y <=1; y++)
+
+    FFX_UNROLL
+    for (var y: FfxInt32 = -1; y <= 1; y++)
     {
-        
+        FFX_UNROLL
         for (var x: FfxInt32 = -1; x <= 1; x++)
         {
             var sampleCoord: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(iPxPos, FfxInt32x2(x, y), FfxInt32x2(RenderSize()));
@@ -143,7 +144,7 @@ fn ComputeThinFeatureConfidence(iPxPos: FfxInt32x2) -> FfxFloat32
     var fLumaMin: FfxFloat32 = FSR3UPSCALER_FP32_MAX;
     var fLumaMax: FfxFloat32 = FSR3UPSCALER_FP32_MIN;
 
-    
+    FFX_UNROLL
     for (var iSampleIndex: FfxInt32 = 0; iSampleIndex < iSampleCount; iSampleIndex++) {
         var iPxSamplePos: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(iPxPos, iSampleOffsets[iSampleIndex], FfxInt32x2(RenderSize()));
         fSamples[iSampleIndex]        = LoadCurrentLuma(FfxUInt32x2(iPxSamplePos)) * Exposure();
@@ -159,7 +160,7 @@ fn ComputeThinFeatureConfidence(iPxPos: FfxInt32x2) -> FfxFloat32
 
     var uPatternMask: FfxUInt32 = (1u << FfxUInt32(iNucleusIndex)); // Flag nucleus as similar
 
-    const uNumRejectionMasks: FfxUInt32 = 4;
+    const uNumRejectionMasks: FfxInt32 = 4;
     var uRejectionMasks: array<FfxUInt32, uNumRejectionMasks> = array<FfxUInt32, uNumRejectionMasks>(
         (1u << FfxUInt32(1)) | (1u << FfxUInt32(2)) | (1u << FfxUInt32(4)) | (1u << FfxUInt32(iNucleusIndex)), // Upper left
         (1u << FfxUInt32(2)) | (1u << FfxUInt32(3)) | (1u << FfxUInt32(5)) | (1u << FfxUInt32(iNucleusIndex)), // Upper right
@@ -167,8 +168,7 @@ fn ComputeThinFeatureConfidence(iPxPos: FfxInt32x2) -> FfxFloat32
         (1u << FfxUInt32(5)) | (1u << FfxUInt32(7)) | (1u << FfxUInt32(8)) | (1u << FfxUInt32(iNucleusIndex))  // Lower right
     );
 
-    
-    
+    FFX_UNROLL
     for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iSampleCount; iSampleIndex++) {
 
         var fDifference: FfxFloat32 = abs(fSamples[iSampleIndex] - fSamples[iNucleusIndex]) / (fLumaMax - fLumaMin);
@@ -191,8 +191,8 @@ fn ComputeThinFeatureConfidence(iPxPos: FfxInt32x2) -> FfxFloat32
         return 0.0f;
     }
 
-    
-    for (var i: FfxInt32 = 0; i < FfxInt32(uNumRejectionMasks); i++)
+    FFX_UNROLL
+    for (var i: FfxInt32 = 0; i < uNumRejectionMasks; i++)
     {
         if ((uPatternMask & uRejectionMasks[i]) == uRejectionMasks[i])
         {

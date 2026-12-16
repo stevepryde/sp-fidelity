@@ -53,18 +53,17 @@ fn RectifyHistory(params: AccumulationPassCommonParams, data: ptr<function, Accu
     var fBoxScaleT: FfxFloat32 = max(f4kVelocityFactor, max(fDistanceFactor, max(fAccumulationFactor, max(fReactiveFactor, fShadingChangeFactor))));
     
     var fBoxScale: FfxFloat32 = mix(3.0f, 1.0f, fBoxScaleT);
-    var fScaledBoxVec: FfxFloat32x3 = (*data).clippingBox.boxVec * FfxFloat32x3(1.7f, 1.0f, 1.0f) * fBoxScale;
+    var fScaledBoxVec: FfxFloat32x3 = (*data).clippingBox.boxVec * fBoxScale;
 
-    var fClampedScaledBoxVec: FfxFloat32x3 = max(fScaledBoxVec, FfxFloat32x3(1.193e-7f, 1.193e-7f, 1.193e-7f));
-    var fTransformedHistoryColor: FfxFloat32x3 = ((*data).fHistoryColor - (*data).clippingBox.boxCenter) / fClampedScaledBoxVec;
-
-    // SDK-P39: one nearly constant axis can dominate the normalized distance.
-    // Projecting onto a sphere (or a chroma disk) then pulls unrelated axes
-    // toward the jittered box center. As in FSR2, clip each axis separately,
-    // retaining FSR3's own variance radii and history protection.
-    if (any(abs(fTransformedHistoryColor) > FfxFloat32x3(1.0f))) {
-        let fClampedHistoryColor = clamp(fTransformedHistoryColor, FfxFloat32x3(-1.0f), FfxFloat32x3(1.0f));
-        var fFinalClampedHistoryColor: FfxFloat32x3 = (fClampedHistoryColor * fScaledBoxVec) + (*data).clippingBox.boxCenter;
+    // SDK-P39/P43: apply both boxes even when history is inside one of
+    // them. Otherwise a tiny change in one axis can switch RGB clipping
+    // on for an unrelated channel. Leave interior history untouched.
+    let center = (*data).clippingBox.boxCenter;
+    let clipped = clamp((*data).fHistoryColor, center - fScaledBoxVec, center + fScaledBoxVec);
+    let clippedRgb = YCoCgToRGB_f32x3(clipped);
+    let clampedRgb = clamp(clippedRgb, (*data).rgbMin, (*data).rgbMax);
+    if (any(clipped != (*data).fHistoryColor) || any(clampedRgb != clippedRgb)) {
+        let fFinalClampedHistoryColor = RGBToYCoCg_f32x3(clampedRgb);
 
         // Scale history color using rectification info, also using accumulation mask to avoid potential invalid color protection
         var fHistoryContribution: FfxFloat32 = max(params.fLumaInstabilityFactor, (*data).fLockContributionThisFrame) * params.fAccumulation * (1 - params.fDisocclusion);

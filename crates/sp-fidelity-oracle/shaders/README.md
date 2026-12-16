@@ -138,15 +138,19 @@ the crate.
 
 From the oracle crate directory, export the full upscaler table and the
 optical-flow/frame-interpolation tables with the same pinned tools.
-The unmodified upscaler reproduces SDK-P39 and SDK-P40. The strict accumulate comparisons
-use a separate export with per-channel rectification and the edge history correction.
+Strict accumulation, luma-history and padded depth comparisons use a
+separate export with the SDK-P39 through SDK-P45 changes. Negative
+controls use unchanged HLSL.
 
 ```sh
 for o in $(seq 0 63) $(seq 128 191); do
   python3 tools/compile_dxc_oracle.py --effect fsr3upscaler --options "$o" \
     --dxc ~/VulkanSDK/1.4.357.1/macOS/bin/dxc-3.7 --spirv-cross /opt/homebrew/bin/spirv-cross
   python3 tools/compile_dxc_oracle.py --effect fsr3upscaler --options "$o" \
-    --correction SDK-P39 --correction SDK-P40 --pass-name fsr3upscaler_accumulate --pass-name fsr3upscaler_accumulate_sharpen \
+    --correction SDK-P39 --correction SDK-P40 --correction SDK-P41 --correction SDK-P42 \
+    --correction SDK-P43 --correction SDK-P44 --correction SDK-P45 \
+    --pass-name fsr3upscaler_prepare_inputs --pass-name fsr3upscaler_luma_instability \
+    --pass-name fsr3upscaler_accumulate --pass-name fsr3upscaler_accumulate_sharpen \
     --dxc ~/VulkanSDK/1.4.357.1/macOS/bin/dxc-3.7 --spirv-cross /opt/homebrew/bin/spirv-cross
 done
 for o in 0 2 4 6; do

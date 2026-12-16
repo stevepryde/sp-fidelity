@@ -91,12 +91,19 @@ Timestamp pools measure SDK compute jobs; clear and copy jobs consume no slots.
 A job's pair spans both of a split SPD's dispatches; the transfers of a
 texture a pass binds as a buffer are not timed.
 
-Each pipeline keeps the bind groups of the last two resource sets its jobs
-bound (FSR2 alternates two by frame) and its own uniform buffers, into which
-each job's constants are copied from one upload buffer per
-`execute_gpu_jobs`. A kept group holds the textures it binds, so a caller's
-texture stays allocated until its pipelines bind two other sets or the context
-is destroyed.
+Each pipeline keeps its uniform buffers and the last two bind groups.
+The backend copies constants in job order and reuses upload buffers
+after successful asynchronous remapping. A failed remap drops the buffer.
+Submit returned encoders and allow normal wgpu polling for reuse.
+The backend keeps two recent clear groups and reuses packed texture
+transfers across frames.
+A cached group holds its textures until eviction or context destruction.
+Re-register the same shared depth texture each frame to reuse its group.
+The synchronized M5 upscaler benchmark measured zero steady-state GPU
+resource allocations (buffers, views and bind groups). CPU heap allocations
+remain for boxed wgpu mapping callbacks and temporary WebGPU mapped-write
+buffers.
+
 `set_fp16_supported(false)` reports a device without FP16 so contexts created
 afterwards use the FP32 permutations.
 
@@ -141,7 +148,7 @@ backend's `presentation` module and configuration callback. It forwards
 `sp-fidelity/frame-generation`; upscaling needs neither feature.
 
 ```toml
-sp-fidelity-wgpu = { version = "0.3.7", features = ["frame-generation"] }
+sp-fidelity-wgpu = { version = "0.3.8", features = ["frame-generation"] }
 ```
 
 Contributor examples:

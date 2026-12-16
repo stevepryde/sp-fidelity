@@ -40,40 +40,9 @@ struct FetchedBilinearSamples {
     fColor11: FfxFloat32x4,
 }
 
+// The history texture is RGBA16F. Keep unmodified taps in their native
+// precision where available. All filter arithmetic is FP32 (SDK-P44).
 struct FetchedBicubicSamples {
-
-    fColor00: FfxFloat32x4,
-    fColor10: FfxFloat32x4,
-    fColor20: FfxFloat32x4,
-    fColor30: FfxFloat32x4,
-
-    fColor01: FfxFloat32x4,
-    fColor11: FfxFloat32x4,
-    fColor21: FfxFloat32x4,
-    fColor31: FfxFloat32x4,
-
-    fColor02: FfxFloat32x4,
-    fColor12: FfxFloat32x4,
-    fColor22: FfxFloat32x4,
-    fColor32: FfxFloat32x4,
-
-    fColor03: FfxFloat32x4,
-    fColor13: FfxFloat32x4,
-    fColor23: FfxFloat32x4,
-    fColor33: FfxFloat32x4,
-}
-
-#if FFX_HALF
-struct FetchedBilinearSamplesMin16 {
-
-    fColor00: FFX_MIN16_F4,
-    fColor10: FFX_MIN16_F4,
-
-    fColor01: FFX_MIN16_F4,
-    fColor11: FFX_MIN16_F4,
-}
-
-struct FetchedBicubicSamplesMin16 {
 
     fColor00: FFX_MIN16_F4,
     fColor10: FFX_MIN16_F4,
@@ -95,10 +64,18 @@ struct FetchedBicubicSamplesMin16 {
     fColor23: FFX_MIN16_F4,
     fColor33: FFX_MIN16_F4,
 }
+
+#if FFX_HALF
+struct FetchedBilinearSamplesMin16 {
+
+    fColor00: FFX_MIN16_F4,
+    fColor10: FFX_MIN16_F4,
+
+    fColor01: FFX_MIN16_F4,
+    fColor11: FFX_MIN16_F4,
+}
+
 #else //FFX_HALF
-// #define FetchedBicubicSamplesMin16 FetchedBicubicSamples
-// #define FetchedBilinearSamplesMin16 FetchedBilinearSamples
-alias FetchedBicubicSamplesMin16 = FetchedBicubicSamples;
 alias FetchedBilinearSamplesMin16 = FetchedBilinearSamples;
 #endif //FFX_HALF
 
@@ -231,292 +208,89 @@ fn Lanczos2_UseLUT_f16(x: FFX_MIN16_F) -> FFX_MIN16_F
 
 #endif //FFX_HALF
 
-fn Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(fColor0: FfxFloat32x4, fColor1: FfxFloat32x4, fColor2: FfxFloat32x4, fColor3: FfxFloat32x4, t: FfxFloat32) -> FfxFloat32x4
+// SDK-P44: reflection restricts the angle to [0, pi/4]. Evaluate the
+// degree 9 and 8 Taylor series over the full interval to avoid depending
+// on device sin/cos accuracy near zero or at the reflection boundary.
+fn HistorySinCos(angle: FfxFloat32) -> FfxFloat32x2
 {
-    let fWeight0: FfxFloat32 = Lanczos2_UseLUT_f32(-1.f - t);
-    let fWeight1: FfxFloat32 = Lanczos2_UseLUT_f32(-0.f - t);
-    let fWeight2: FfxFloat32 = Lanczos2_UseLUT_f32(1.f - t);
-    let fWeight3: FfxFloat32 = Lanczos2_UseLUT_f32(2.f - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
+    let a2 = angle * angle;
+    let s = angle * (1.0f + a2 * (-1.0f / 6.0f + a2 * (1.0f / 120.0f + a2 * (-1.0f / 5040.0f + a2 * (1.0f / 362880.0f)))));
+    let c = 1.0f + a2 * (-0.5f + a2 * (1.0f / 24.0f + a2 * (-1.0f / 720.0f + a2 * (1.0f / 40320.0f))));
+    return FfxFloat32x2(s, c);
 }
-#if FFX_HALF
-fn Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(fColor0: FFX_MIN16_F4, fColor1: FFX_MIN16_F4, fColor2: FFX_MIN16_F4, fColor3: FFX_MIN16_F4, t: FFX_MIN16_F) -> FFX_MIN16_F4
-{
-    let fWeight0: FFX_MIN16_F = Lanczos2_UseLUT_f16(FFX_MIN16_F(-1.f) - t);
-    let fWeight1: FFX_MIN16_F = Lanczos2_UseLUT_f16(FFX_MIN16_F(-0.f) - t);
-    let fWeight2: FFX_MIN16_F = Lanczos2_UseLUT_f16(FFX_MIN16_F(1.f) - t);
-    let fWeight3: FFX_MIN16_F = Lanczos2_UseLUT_f16(FFX_MIN16_F(2.f) - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
-}
-#endif
 
-fn Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(fColor0: FfxFloat32x4, fColor1: FfxFloat32x4, fColor2: FfxFloat32x4, fColor3: FfxFloat32x4, t: FfxFloat32) -> FfxFloat32x4
+fn ReferenceWeights(fraction: FfxFloat32) -> FfxFloat32x4
 {
-    let fWeight0: FfxFloat32 = Lanczos2_f32(-1.f - t);
-    let fWeight1: FfxFloat32 = Lanczos2_f32(-0.f - t);
-    let fWeight2: FfxFloat32 = Lanczos2_f32(1.f - t);
-    let fWeight3: FfxFloat32 = Lanczos2_f32(2.f - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
+    let t = min(fraction, 1.0f - fraction);
+    const HALF_PI = 1.5707963267948966;
+    let sc = HistorySinCos(HALF_PI * t);
+    let s = sc.x;
+    let c = sc.y;
+    let d = FfxFloat32x4(1.0f + t, t, 1.0f - t, 2.0f - t);
+    let factor = (1.0 / (HALF_PI * HALF_PI)) * s * c;
+    var w = FfxFloat32x4(-c, s, c, -s) * factor / max(d * d, FfxFloat32x4(FSR3UPSCALER_FP32_MIN));
+    w.y = select(w.y, 1.0f, t < FSR3UPSCALER_EPSILON);
+    return select(w, w.wzyx, fraction > 0.5f);
+}
+
+fn HistoryWeights_f32(t: FfxFloat32) -> FfxFloat32x4
+{
+#if FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE == 1
+    return FfxFloat32x4(Lanczos2_UseLUT_f32(FfxFloat32(-1) - t), Lanczos2_UseLUT_f32(-t),
+        Lanczos2_UseLUT_f32(FfxFloat32(1) - t), Lanczos2_UseLUT_f32(FfxFloat32(2) - t));
+#elif FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE == 2
+    return FfxFloat32x4(Lanczos2ApproxNoClamp_f32(FfxFloat32(-1) - t), Lanczos2ApproxNoClamp_f32(-t),
+        Lanczos2ApproxNoClamp_f32(FfxFloat32(1) - t), Lanczos2ApproxNoClamp_f32(FfxFloat32(2) - t));
+#else
+    return ReferenceWeights(t);
+#endif
+}
+
+fn NormalizedHistoryWeights(t: FfxFloat32) -> FfxFloat32x4
+{
+    let w = HistoryWeights_f32(t);
+    let sum = w.x + w.y + w.z + w.w;
+    if (sum <= 0.0f) {
+        return select(FfxFloat32x4(0, 1, 0, 0), FfxFloat32x4(0, 0, 1, 0), t > 0.5f);
+    }
+    return w / sum;
+}
+
+fn FilterHistoryRow(a: FFX_MIN16_F4, b: FFX_MIN16_F4, c: FFX_MIN16_F4, d: FFX_MIN16_F4, w: FfxFloat32x4) -> FfxFloat32x4
+{
+    return w.x * FfxFloat32x4(a) + w.y * FfxFloat32x4(b) + w.z * FfxFloat32x4(c) + w.w * FfxFloat32x4(d);
 }
 
 fn Lanczos2_FetchedBicubicSamples_f32x2(Samples: FetchedBicubicSamples, fPxFrac: FfxFloat32x2) -> FfxFloat32x4
 {
-    let fColorX0: FfxFloat32x4 = Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FfxFloat32x4 = Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FfxFloat32x4 = Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FfxFloat32x4 = Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FfxFloat32x4 = Lanczos2_f32x4_f32x4_f32x4_f32x4_f32(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
+    let x = NormalizedHistoryWeights(fPxFrac.x);
+    let y = NormalizedHistoryWeights(fPxFrac.y);
+    let row0 = FilterHistoryRow(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, x);
+    let row1 = FilterHistoryRow(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, x);
+    let row2 = FilterHistoryRow(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, x);
+    let row3 = FilterHistoryRow(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, x);
+    let color = y.x * row0 + y.y * row1 + y.z * row2 + y.w * row3;
 
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FfxFloat32x4, 4> = array<FfxFloat32x4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FfxFloat32x4 = fDeringingSamples[0];
-    var fDeringingMax: FfxFloat32x4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++) {
-
-        fDeringingMin = ffxMin_f32x4_f32x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f32x4_f32x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
+    // Dering against the central 2x2 footprint.
+    let lo = min(min(Samples.fColor11, Samples.fColor21), min(Samples.fColor12, Samples.fColor22));
+    let hi = max(max(Samples.fColor11, Samples.fColor21), max(Samples.fColor12, Samples.fColor22));
+    return clamp(color, FfxFloat32x4(lo), FfxFloat32x4(hi));
 }
 
-#if FFX_HALF
-fn Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(fColor0: FFX_MIN16_F4, fColor1: FFX_MIN16_F4, fColor2: FFX_MIN16_F4, fColor3: FFX_MIN16_F4, t: FFX_MIN16_F) -> FFX_MIN16_F4
-{
-    let fWeight0: FFX_MIN16_F = Lanczos2_f16(FFX_MIN16_F(-1.f) - t);
-    let fWeight1: FFX_MIN16_F = Lanczos2_f16(FFX_MIN16_F(-0.f) - t);
-    let fWeight2: FFX_MIN16_F = Lanczos2_f16(FFX_MIN16_F(1.f) - t);
-    let fWeight3: FFX_MIN16_F = Lanczos2_f16(FFX_MIN16_F(2.f) - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
-}
-
-fn Lanczos2_FetchedBicubicSamplesMin16_f16x2(Samples: FetchedBicubicSamplesMin16, fPxFrac: FFX_MIN16_F2) -> FFX_MIN16_F4
-{
-    let fColorX0: FFX_MIN16_F4 = Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FFX_MIN16_F4 = Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FFX_MIN16_F4 = Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FFX_MIN16_F4 = Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FFX_MIN16_F4 = Lanczos2_f16x4_f16x4_f16x4_f16x4_f16(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
-
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FFX_MIN16_F4, 4> = array<FFX_MIN16_F4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FFX_MIN16_F4 = fDeringingSamples[0];
-    var fDeringingMax: FFX_MIN16_F4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++)
-    {
-        fDeringingMin = ffxMin_f16x4_f16x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f16x4_f16x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
-}
-#endif //FFX_HALF
-
-
-fn Lanczos2LUT_FetchedBicubicSamples_f32x2(Samples: FetchedBicubicSamples, fPxFrac: FfxFloat32x2) -> FfxFloat32x4
-{
-    let fColorX0: FfxFloat32x4 = Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FfxFloat32x4 = Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FfxFloat32x4 = Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FfxFloat32x4 = Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FfxFloat32x4 = Lanczos2_UseLUT_f32x4_f32x4_f32x4_f32x4_f32(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
-
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FfxFloat32x4, 4> = array<FfxFloat32x4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FfxFloat32x4 = fDeringingSamples[0];
-    var fDeringingMax: FfxFloat32x4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++) {
-
-        fDeringingMin = ffxMin_f32x4_f32x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f32x4_f32x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
-}
-
-#if FFX_HALF
-
-
-fn Lanczos2LUT_FetchedBicubicSamplesMin16_f16x2(Samples: FetchedBicubicSamplesMin16, fPxFrac: FFX_MIN16_F2) -> FFX_MIN16_F4
-{
-    let fColorX0: FFX_MIN16_F4 = Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FFX_MIN16_F4 = Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FFX_MIN16_F4 = Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FFX_MIN16_F4 = Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FFX_MIN16_F4 = Lanczos2_UseLUT_f16x4_f16x4_f16x4_f16x4_f16(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
-
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FFX_MIN16_F4, 4> = array<FFX_MIN16_F4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FFX_MIN16_F4 = fDeringingSamples[0];
-    var fDeringingMax: FFX_MIN16_F4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++)
-    {
-        fDeringingMin = ffxMin_f16x4_f16x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f16x4_f16x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
-}
-#endif //FFX_HALF
-
-
-
-fn Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(fColor0: FfxFloat32x4, fColor1: FfxFloat32x4, fColor2: FfxFloat32x4, fColor3: FfxFloat32x4, t: FfxFloat32) -> FfxFloat32x4
-{
-    let fWeight0: FfxFloat32 = Lanczos2ApproxNoClamp_f32(-1.f - t);
-    let fWeight1: FfxFloat32 = Lanczos2ApproxNoClamp_f32(-0.f - t);
-    let fWeight2: FfxFloat32 = Lanczos2ApproxNoClamp_f32(1.f - t);
-    let fWeight3: FfxFloat32 = Lanczos2ApproxNoClamp_f32(2.f - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
-}
-
-#if FFX_HALF
-fn Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(fColor0: FFX_MIN16_F4, fColor1: FFX_MIN16_F4, fColor2: FFX_MIN16_F4, fColor3: FFX_MIN16_F4, t: FFX_MIN16_F) -> FFX_MIN16_F4
-{
-    let fWeight0: FFX_MIN16_F = Lanczos2ApproxNoClamp_f16(FFX_MIN16_F(-1.f) - t);
-    let fWeight1: FFX_MIN16_F = Lanczos2ApproxNoClamp_f16(FFX_MIN16_F(-0.f) - t);
-    let fWeight2: FFX_MIN16_F = Lanczos2ApproxNoClamp_f16(FFX_MIN16_F(1.f) - t);
-    let fWeight3: FFX_MIN16_F = Lanczos2ApproxNoClamp_f16(FFX_MIN16_F(2.f) - t);
-    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
-}
-#endif //FFX_HALF
-
-fn Lanczos2Approx_FetchedBicubicSamples_f32x2(Samples: FetchedBicubicSamples, fPxFrac: FfxFloat32x2) -> FfxFloat32x4
-{
-    let fColorX0: FfxFloat32x4 = Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FfxFloat32x4 = Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FfxFloat32x4 = Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FfxFloat32x4 = Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FfxFloat32x4 = Lanczos2Approx_f32x4_f32x4_f32x4_f32x4_f32(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
-
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FfxFloat32x4, 4> = array<FfxFloat32x4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FfxFloat32x4 = fDeringingSamples[0];
-    var fDeringingMax: FfxFloat32x4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++)
-    {
-        fDeringingMin = ffxMin_f32x4_f32x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f32x4_f32x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
-}
-
-#if FFX_HALF
-fn Lanczos2Approx_FetchedBicubicSamplesMin16_f16x2(Samples: FetchedBicubicSamplesMin16, fPxFrac: FFX_MIN16_F2) -> FFX_MIN16_F4
-{
-    let fColorX0: FFX_MIN16_F4 = Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
-    let fColorX1: FFX_MIN16_F4 = Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
-    let fColorX2: FFX_MIN16_F4 = Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
-    let fColorX3: FFX_MIN16_F4 = Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
-    var fColorXY: FFX_MIN16_F4 = Lanczos2Approx_f16x4_f16x4_f16x4_f16x4_f16(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
-
-    // Deringing
-
-    // TODO: only use 4 by checking jitter
-    let iDeringingSampleCount: FfxInt32 = 4;
-    let fDeringingSamples: array<FFX_MIN16_F4, 4> = array<FFX_MIN16_F4, 4>(
-        Samples.fColor11,
-        Samples.fColor21,
-        Samples.fColor12,
-        Samples.fColor22,
-    );
-
-    var fDeringingMin: FFX_MIN16_F4 = fDeringingSamples[0];
-    var fDeringingMax: FFX_MIN16_F4 = fDeringingSamples[0];
-
-    FFX_UNROLL
-    for (var iSampleIndex: FfxInt32 = 1; iSampleIndex < iDeringingSampleCount; iSampleIndex++)
-    {
-        fDeringingMin = ffxMin_f16x4_f16x4(fDeringingMin, fDeringingSamples[iSampleIndex]);
-        fDeringingMax = ffxMax_f16x4_f16x4(fDeringingMax, fDeringingSamples[iSampleIndex]);
-    }
-
-    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
-
-    return fColorXY;
-}
-#endif
-
-// Clamp by offset direction. Assuming iPxSample is already in range and iPxOffset is compile time constant.
+// SDK-P41: the outermost texels are valid history, even for a 1x1 viewport.
 fn ClampCoord_i32x2_i32x2_i32x2(iPxSample: FfxInt32x2, iPxOffset: FfxInt32x2, iTextureSize: FfxInt32x2) -> FfxInt32x2
 {
     var result: FfxInt32x2 = iPxSample + iPxOffset;
-    result.x = max(FfxInt32(1), min(result.x, iTextureSize.x - FfxInt32(2)));
-    result.y = max(FfxInt32(1), min(result.y, iTextureSize.y - FfxInt32(2)));
+    result.x = max(FfxInt32(0), min(result.x, iTextureSize.x - FfxInt32(1)));
+    result.y = max(FfxInt32(0), min(result.y, iTextureSize.y - FfxInt32(1)));
     return result;
 }
 #if FFX_HALF
 fn ClampCoord_i16x2_i16x2_i16x2(iPxSample: FFX_MIN16_I2, iPxOffset: FFX_MIN16_I2, iTextureSize: FFX_MIN16_I2) -> FFX_MIN16_I2
 {
     var result: FFX_MIN16_I2 = iPxSample + iPxOffset;
-    result.x = max(FFX_MIN16_I(1), min(result.x, iTextureSize.x - FFX_MIN16_I(2)));
-    result.y = max(FFX_MIN16_I(1), min(result.y, iTextureSize.y - FFX_MIN16_I(2)));
+    result.x = max(FFX_MIN16_I(0), min(result.x, iTextureSize.x - FFX_MIN16_I(1)));
+    result.y = max(FFX_MIN16_I(0), min(result.y, iTextureSize.y - FFX_MIN16_I(1)));
     return result;
 }
 #endif //FFX_HALF
@@ -530,40 +304,13 @@ fn ClampCoord_i16x2_i16x2_i16x2(iPxSample: FFX_MIN16_I2, iPxOffset: FFX_MIN16_I2
 //     16 fColorXY members, X and Y in -1..+2 in the declaration order above, is
 //     TextureType(LoadTexture(ClampCoord(iPxSample, AddrType(X, Y), iTextureSize))).
 // DeclareCustomFetchBicubicSamples(Name, LoadTexture): SampleType
-//     FetchedBicubicSamples, TextureType FfxFloat32x4, AddrType FfxInt32x2.
-// DeclareCustomFetchBicubicSamplesMin16(Name, LoadTexture): SampleType
-//     FetchedBicubicSamplesMin16, TextureType FFX_MIN16_F4, AddrType FfxInt32x2.
+//     FetchedBicubicSamples, TextureType FFX_MIN16_F4, AddrType FfxInt32x2.
 // DeclareCustomFetchBilinearSamplesWithType(SampleType, TextureType, AddrType, Name, LoadTexture)
 //     As above with fColor00, fColor10, fColor01 and fColor11 at offsets
 //     (+0, +0), (+1, +0), (+0, +1) and (+1, +1).
 // DeclareCustomFetchBilinearSamples(Name, LoadTexture) and
 // DeclareCustomFetchBilinearSamplesMin16(Name, LoadTexture): as the bicubic ones.
-// DeclareCustomTextureSample(Name, InterpolateSamples, FetchSamples)
-//     FfxFloat32x4 Name(FfxFloat32x2 fUvSample, FfxInt32x2 iTextureSize)
-//     {
-//         FfxFloat32x2 fPxSample = (fUvSample * FfxFloat32x2(iTextureSize)) - FfxFloat32x2(0.5f, 0.5f);
-//         FfxFloat32x2 fPxFrac = ffxFract(fPxSample);
-//         /* Clamp base coords */
-//         fPxSample.x = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.x - 1), fPxSample.x));
-//         fPxSample.y = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.y - 1), fPxSample.y));
-//         /* */
-//         FfxInt32x2 iPxSample = FfxInt32x2(floor(fPxSample));
-//         FfxFloat32x4 fColorXY = FfxFloat32x4(InterpolateSamples(FetchSamples(iPxSample, iTextureSize), fPxFrac));
-//         return fColorXY;
-//     }
-// DeclareCustomTextureSampleMin16(Name, InterpolateSamples, FetchSamples)
-//     As above, but retaining the SDK upper clamp of iTextureSize (without -1),
-//     returning FFX_MIN16_F4, with FFX_MIN16_F2 fPxFrac =
-//     FFX_MIN16_F2(ffxFract(fPxSample)) and FFX_MIN16_F4 fColorXY =
-//     FFX_MIN16_F4(InterpolateSamples(FetchSamples(iPxSample, iTextureSize), fPxFrac)).
-//
-// #define FFX_FSR3UPSCALER_CONCAT_ID(x, y) x ## y
-// #define FFX_FSR3UPSCALER_CONCAT(x, y) FFX_FSR3UPSCALER_CONCAT_ID(x, y)
-// #define FFX_FSR3UPSCALER_SAMPLER_1D_0 Lanczos2
-// #define FFX_FSR3UPSCALER_SAMPLER_1D_1 Lanczos2LUT
-// #define FFX_FSR3UPSCALER_SAMPLER_1D_2 Lanczos2Approx
-// #define FFX_FSR3UPSCALER_GET_LANCZOS_SAMPLER1D(x) FFX_FSR3UPSCALER_CONCAT(FFX_FSR3UPSCALER_SAMPLER_1D_, x)
-// WGSL: the invoking header selects among the three with
-// #if <option> == 0 / #elif <option> == 1 / #else.
+// Both history precisions share DeclareCustomTextureSample with SDK-P41.
+// HistoryWeights selects the SDK's reference, LUT or polynomial filter.
 
 #endif //!defined( FFX_FSR3UPSCALER_SAMPLE_H )

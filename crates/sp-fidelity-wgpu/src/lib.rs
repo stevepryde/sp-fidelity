@@ -48,6 +48,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -368,8 +369,6 @@ struct Pipeline {
     layout: wgpu::BindGroupLayout,
     /// Layout entries by WGSL binding.
     entries: HashMap<u32, wgpu::BindGroupLayoutEntry>,
-    /// Constant buffer sizes by WGSL binding, from the WGSL declaration.
-    constant_sizes: HashMap<u32, u64>,
     /// One uniform buffer per constant buffer binding, which each job's
     /// constants are copied into before it runs.
     constants: Vec<(u32, wgpu::Buffer)>,
@@ -397,12 +396,84 @@ struct JobBinding {
     size: Option<u64>,
 }
 
-/// A job's constant buffer in the upload buffer of `stage_constants`.
-struct StagedConstants {
-    /// Its WGSL binding.
-    binding: u32,
-    offset: u64,
-    size: u64,
+/// Uniform copies for one encoder share mapped chunks. Only successful
+/// asynchronous mappings return to the pool: WebGPU can reject mapAsync.
+#[derive(Default)]
+struct ConstantUploads {
+    free: Arc<Mutex<Vec<wgpu::Buffer>>>,
+    active: Option<(wgpu::Buffer, u64)>,
+}
+
+impl ConstantUploads {
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uniform: &wgpu::Buffer,
+        bytes: &[u8],
+    ) -> Result<(), FfxErrorCode> {
+        let size = uniform.size();
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(buffer, offset)| offset + size > buffer.size())
+        {
+            self.finish(encoder);
+        }
+        let (buffer, offset) = self.active.get_or_insert_with(|| {
+            let mut free = self.free.lock().unwrap();
+            let chunk = free
+                .iter()
+                .position(|b| b.size() >= size)
+                .map(|i| free.swap_remove(i));
+            drop(free);
+            let buffer = chunk.unwrap_or_else(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("FfxConstantBuffer upload"),
+                    size: size.max(4096),
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                })
+            });
+            (buffer, 0)
+        });
+        let mut view = buffer
+            .get_mapped_range_mut(*offset..*offset + size)
+            .map_err(|_| FFX_ERROR_BACKEND_API_ERROR)?;
+        let len = bytes.len().min(size as usize);
+        view.slice(..len).copy_from_slice(&bytes[..len]);
+        if len < size as usize {
+            view.slice(len..).fill(0);
+        }
+        drop(view);
+        encoder.copy_buffer_to_buffer(buffer, *offset, uniform, 0, size);
+        *offset += size.next_multiple_of(wgpu::MAP_ALIGNMENT);
+        Ok(())
+    }
+
+    fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
+        if let Some((buffer, _)) = self.active.take() {
+            buffer.unmap();
+            let free = self.free.clone();
+            encoder.map_buffer_on_submit(
+                &buffer.clone(),
+                wgpu::MapMode::Write,
+                ..,
+                move |result| {
+                    if result.is_ok() {
+                        free.lock().unwrap().push(buffer);
+                    }
+                },
+            );
+        }
+    }
+}
+
+struct ClearGroup {
+    texture: wgpu::Texture,
+    columns: u32,
+    color: [u32; 4],
+    group: wgpu::BindGroup,
 }
 
 struct EffectContext {
@@ -437,6 +508,8 @@ pub struct FfxWgpuBackend {
     grid: dispatch_grid::DispatchGrid,
     /// By format and the texels a component takes (`storage::Allocation`).
     clears: HashMap<(wgpu::TextureFormat, u32), wgpu::ComputePipeline>,
+    clear_groups: Vec<ClearGroup>,
+    uploads: RefCell<ConstantUploads>,
     /// The second dispatch of a split SPD pass (`upscaler_spd`), by the
     /// pass's `FfxPipelineState::pipeline`: an index into `pipelines`.
     spd_tails: HashMap<usize, usize>,
@@ -604,6 +677,8 @@ impl FfxWgpuBackend {
             command_lists: Vec::new(),
             grid: dispatch_grid::DispatchGrid::new(device),
             clears: HashMap::new(),
+            clear_groups: Vec::new(),
+            uploads: RefCell::default(),
             spd_tails: HashMap::new(),
             texture_buffers: Vec::new(),
             #[cfg(feature = "frame-generation")]
@@ -651,19 +726,24 @@ impl FfxWgpuBackend {
             .command_lists
             .get_mut(command_list.checked_sub(1)?)?
             .take()?;
+        // Keep this list's external textures until the next list. The SDK
+        // releases and re-registers shared depth every frame.
+        self.prune_texture_caches();
         for handle in self.external_handles.drain(..) {
             self.handles.remove(&handle);
         }
-        self.prune_texture_buffers();
         Some(encoder)
     }
 
-    fn prune_texture_buffers(&mut self) {
-        self.texture_buffers.retain(|backing| {
+    fn prune_texture_caches(&mut self) {
+        let live = |texture: &wgpu::Texture| {
             self.handles
                 .values()
-                .any(|handle| handle.object == Object::Texture(backing.texture.clone()))
-        });
+                .any(|h| matches!(&h.object, Object::Texture(t) if t == texture))
+        };
+        self.texture_buffers
+            .retain(|backing| live(&backing.texture));
+        self.clear_groups.retain(|clear| live(&clear.texture));
     }
 
     /// `ffxGetResourceDX12`: an `FfxResource` for a caller texture, described
@@ -953,6 +1033,40 @@ impl FfxWgpuBackend {
         }
         let columns = self.resource(clear.target)?.columns;
         let pipeline = self.clear_pipeline(texture.format(), columns)?;
+        let color = clear.color.map(f32::to_bits);
+        let entry = if let Some(index) = self
+            .clear_groups
+            .iter()
+            .position(|g| g.texture == texture && g.columns == columns && g.color == color)
+        {
+            self.clear_groups.remove(index)
+        } else {
+            let group = self.clear_group(&pipeline, &texture, &clear.color)?;
+            ClearGroup {
+                texture: texture.clone(),
+                columns,
+                color,
+                group,
+            }
+        };
+        self.clear_groups.insert(0, entry);
+        self.clear_groups.truncate(KEPT_GROUPS);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("FFX_GPU_JOB_CLEAR_FLOAT"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &self.clear_groups[0].group, &[]);
+        pass.dispatch_workgroups(texture.width().div_ceil(8), texture.height().div_ceil(8), 1);
+        Ok(())
+    }
+
+    fn clear_group(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        texture: &wgpu::Texture,
+        color: &[f32; 4],
+    ) -> Result<wgpu::BindGroup, JobFailure> {
         let scopes = CreationScopes::push(&self.device);
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2),
@@ -964,7 +1078,7 @@ impl FfxWgpuBackend {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("FfxClearFloatJobDescription::color"),
-                contents: bytemuck::cast_slice(&clear.color),
+                contents: bytemuck::cast_slice(color),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -982,14 +1096,7 @@ impl FfxWgpuBackend {
             ],
         });
         scopes.check()?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("FFX_GPU_JOB_CLEAR_FLOAT"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(texture.width().div_ceil(8), texture.height().div_ceil(8), 1);
-        Ok(())
+        Ok(group)
     }
 
     fn execute_copy(
@@ -1271,61 +1378,10 @@ impl FfxWgpuBackend {
         }))
     }
 
-    /// Every compute job's constant buffers in one upload buffer, as the
-    /// SDK's DX12 backend copies them into its upload ring
-    /// (`FallbackConstantAllocator` in `ffx_dx12.cpp`): each zero-padded or
-    /// cut to its WGSL struct, which the shader reads no further than. Per
-    /// job, each constant buffer's WGSL binding, offset and size; a job whose
-    /// pipeline is invalid stages nothing and fails when it executes.
-    fn stage_constants(
-        &self,
-        jobs: &[FfxGpuJobDescription],
-    ) -> (Option<wgpu::Buffer>, Vec<Vec<StagedConstants>>) {
-        let mut words: Vec<u32> = Vec::new();
-        let mut ranges = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            let mut job_ranges = Vec::new();
-            if let FfxGpuJobDescriptor::Compute(compute) = &job.descriptor
-                && let Ok(pipeline) = self.pipeline(&compute.pipeline)
-            {
-                let cbs = compute.pipeline.constant_buffer_bindings.iter();
-                for (binding, cb) in cbs.zip(&compute.cbs) {
-                    let wgsl = FFX_WGSL_BINDING_OFFSET_CBV + binding.slot_index;
-                    let Some(size) = pipeline.constant_sizes.get(&wgsl) else {
-                        continue;
-                    };
-                    let start = words.len();
-                    words.extend_from_slice(&cb.data[..cb.num_32bit_entries as usize]);
-                    words.resize(start + size.div_ceil(4) as usize, 0);
-                    job_ranges.push(StagedConstants {
-                        binding: wgsl,
-                        offset: start as u64 * 4,
-                        size: (words.len() - start) as u64 * 4,
-                    });
-                }
-            }
-            ranges.push(job_ranges);
-        }
-        let upload = (!words.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("FfxConstantBuffer upload"),
-                    contents: bytemuck::cast_slice(&words),
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                })
-        });
-        (upload, ranges)
-    }
-
-    /// Records `job` with the constants `stage_constants` staged for it in
-    /// `upload`. Its pipeline keeps the group it binds while later jobs bind
-    /// the same resources (`Pipeline::groups`).
     fn execute_compute(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         job: &FfxComputeJobDescription,
-        upload: Option<&wgpu::Buffer>,
-        constants: &[StagedConstants],
     ) -> Result<(), JobFailure> {
         #[cfg(feature = "frame-generation")]
         let output = self.output_format(job)?;
@@ -1366,19 +1422,20 @@ impl FfxWgpuBackend {
             }
             _ => None,
         };
-        for binding in &state.constant_buffer_bindings {
+        // Copies stay in command order, even when the same pipeline runs
+        // twice before submission. Pad or truncate to the WGSL uniform size.
+        for (index, binding) in state.constant_buffer_bindings.iter().enumerate() {
             let wgsl = FFX_WGSL_BINDING_OFFSET_CBV + binding.slot_index;
-            let staged = constants
-                .iter()
-                .find(|staged| staged.binding == wgsl)
-                .ok_or(FFX_ERROR_INVALID_ARGUMENT)?;
             let (_, buffer) = pipeline
                 .constants
                 .iter()
-                .find(|(constant, _)| *constant == wgsl)
+                .find(|(slot, _)| *slot == wgsl)
                 .ok_or(FFX_ERROR_INVALID_ARGUMENT)?;
-            let upload = upload.ok_or(FFX_ERROR_INVALID_ARGUMENT)?;
-            encoder.copy_buffer_to_buffer(upload, staged.offset, buffer, 0, staged.size);
+            let cb = job.cbs.get(index).ok_or(FFX_ERROR_INVALID_ARGUMENT)?;
+            let bytes: &[u8] = bytemuck::cast_slice(&cb.data[..cb.num_32bit_entries as usize]);
+            self.uploads
+                .borrow_mut()
+                .write(&self.device, encoder, buffer, bytes)?;
         }
 
         if let Some(grid_group) = &pipeline.grid_group {
@@ -1546,7 +1603,6 @@ impl FfxWgpuBackend {
             entries,
             output_source: None,
             spd_epilogue: None,
-            constant_sizes: original.constant_sizes.clone(),
             constants: original.constants.clone(),
             samplers: original.samplers.clone(),
             grid_group: None,
@@ -1713,7 +1769,6 @@ impl FfxWgpuBackend {
             spd_epilogue: None,
             layout,
             entries,
-            constant_sizes: tiles.constant_sizes.clone(),
             constants: tiles.constants.clone(),
             samplers: tiles.samplers.clone(),
             grid_group: None,
@@ -2246,7 +2301,7 @@ impl FfxInterface for FfxWgpuBackend {
                 self.handles.remove(&resource.handle_id);
             }
         }
-        self.prune_texture_buffers();
+        self.prune_texture_caches();
         Ok(())
     }
 
@@ -2452,7 +2507,7 @@ impl FfxInterface for FfxWgpuBackend {
         {
             self.handles.remove(&r.handle_id);
         }
-        self.prune_texture_buffers();
+        self.prune_texture_caches();
         Ok(())
     }
 
@@ -2660,7 +2715,6 @@ impl FfxInterface for FfxWgpuBackend {
             spd_epilogue,
             layout,
             entries,
-            constant_sizes,
             constants,
             samplers,
             grid_group,
@@ -2809,11 +2863,10 @@ impl FfxInterface for FfxWgpuBackend {
                 .chain(frame_jobs)
                 .collect()
         };
-        let (upload, constants) = self.stage_constants(&jobs);
         // The first failing job stops the rest (SDK-P28), so the encoder
         // holds nothing it could not record.
         let mut failure = None;
-        for (job, constants) in jobs.iter().zip(&constants) {
+        for job in &jobs {
             #[cfg(feature = "frame-generation")]
             if let FfxGpuJobDescriptor::Compute(compute) = &job.descriptor
                 && let Err(error) = self.prepare_output_pipeline(compute)
@@ -2838,7 +2891,7 @@ impl FfxInterface for FfxWgpuBackend {
                     .execute_copy(&mut encoder, copy)
                     .map_err(JobFailure::from),
                 FfxGpuJobDescriptor::Compute(compute) => {
-                    self.execute_compute(&mut encoder, compute, upload.as_ref(), constants)
+                    self.execute_compute(&mut encoder, compute)
                 }
             };
             if let Err(error) = result {
@@ -2853,6 +2906,7 @@ impl FfxInterface for FfxWgpuBackend {
             }
             self.observe(&mut observer, &mut encoder, job, true);
         }
+        self.uploads.get_mut().finish(&encoder);
         self.observer = observer;
         self.command_lists[slot] = Some(encoder);
         let Some((job, failure)) = failure else {

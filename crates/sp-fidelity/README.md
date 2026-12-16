@@ -37,6 +37,13 @@ for the difference from the original shader. At high-contrast edges, the
 accumulator now also accounts for how much weight a new sample carries
 when clipping history ([SDK-P40](CONFORMANCE.md#sdk-p40--fsr3-rectification-of-subpixel-edges)).
 
+FSR3 samples the previous active viewport, filters HDR history in FP32,
+excludes padding from depth reconstruction and avoids applying jitter twice
+to luma history. History clipping applies both YCoCg variance and linear
+RGB bounds to preserve filament hue and avoid abrupt colour changes.
+Very thin emitters can still vary in apparent width and leave history after
+disappearing. See [the measurements and limits](CONFORMANCE.md#sdk-p43--fsr3-single-hue-hdr-filaments-u-48).
+
 ## Reflections denoiser
 
 AMD's SSSR calls this component after its ray intersection pass. A caller can

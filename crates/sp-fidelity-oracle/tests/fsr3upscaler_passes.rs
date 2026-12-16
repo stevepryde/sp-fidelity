@@ -1,6 +1,6 @@
 //! Complete FSR 3.1 host sequences through wgpu, replayed pass by pass with
 //! AMD's unchanged HLSL from the captured inputs. Every UAV mip is compared.
-//! A second, strict comparison of both accumulators uses the SDK-P39 + SDK-P40 export.
+//! The strict accumulator, luma history and padded depth controls use corrected HLSL.
 //!
 //! Run explicitly after generating the selected variants:
 //! `cargo test -p sp-fidelity-oracle --release --test fsr3upscaler_passes -- --ignored --nocapture`
@@ -464,8 +464,11 @@ fn dispatch_case(
         };
         match op {
             Op::Dispatch(f) => {
+                let RenderSize::Explicit(width, height) = f.render else {
+                    unreachable!()
+                };
                 let phase =
-                    ffx_fsr3_upscaler_get_jitter_phase_count(render.0 as i32, display.0 as i32);
+                    ffx_fsr3_upscaler_get_jitter_phase_count(width as i32, display.0 as i32);
                 let support::Jitter::Sequence(jitter_index) = f.jitter else {
                     unreachable!()
                 };
@@ -478,11 +481,19 @@ fn dispatch_case(
                         depth: resource("depth", false),
                         motion_vectors: resource("motion-vectors", false),
                         exposure: resource("exposure", false),
-                        reactive: resource("reactive", false),
-                        transparency_and_composition: resource(
-                            "transparency-and-composition",
-                            false,
-                        ),
+                        reactive: if f.present & support::REACTIVE != 0 {
+                            resource("reactive", false)
+                        } else {
+                            Default::default()
+                        },
+                        transparency_and_composition: if f.present
+                            & support::TRANSPARENCY_AND_COMPOSITION
+                            != 0
+                        {
+                            resource("transparency-and-composition", false)
+                        } else {
+                            Default::default()
+                        },
                         output: resource("output", true),
                         dilated_depth: resource("dilated-depth", true),
                         dilated_motion_vectors: resource("dilated-motion-vectors", true),
@@ -495,10 +506,7 @@ fn dispatch_case(
                             x: f.motion_vector_scale.0,
                             y: f.motion_vector_scale.1,
                         },
-                        render_size: FfxDimensions2D {
-                            width: render.0,
-                            height: render.1,
-                        },
+                        render_size: FfxDimensions2D { width, height },
                         enable_sharpening: f.sharpen,
                         sharpness: f.sharpness,
                         frame_time_delta: f.frame_time_delta,
@@ -629,14 +637,36 @@ fn run_case(
     // boundaries. Each caller independently requires the strict
     // accumulator controls, and the temporal suite requires exact strict
     // single-workgroup pyramid controls. Other outputs must remain exact.
+    let corrected_depth = std::cell::OnceCell::new();
     let comparison = compare::compare(&directory, FSR3UPSCALER.stages, &|d| {
+        if d.stage == "fsr3upscaler_prepare_inputs"
+            && d.resource == "reconstructed-prev-nearest-depth"
+            && (!render.0.is_multiple_of(8) || !render.1.is_multiple_of(8))
+        {
+            // Padded invocations in the original can scatter even into
+            // active texels. Require the entire production depth image
+            // to equal corrected HLSL, including every unaffected texel.
+            let corrected = corrected_depth.get_or_init(|| {
+                let pass = FfxFsr3UpscalerPass::PrepareInputs;
+                assert!(strict_pass(&directory, pass).accepted());
+                directory
+                    .join(format!("strict-{}", pass as u32))
+                    .join("metal-replay")
+            });
+            if fs::read(directory.join("wgpu").join(&d.path)).unwrap()
+                == fs::read(corrected.join(&d.path)).unwrap()
+            {
+                return Ok("SDK-P45: entire depth image matches corrected HLSL");
+            }
+            return Err("reconstructed depth differs from corrected HLSL".into());
+        }
         if matches!(
             d.stage.as_str(),
             "fsr3upscaler_accumulate" | "fsr3upscaler_accumulate_sharpen"
         ) && (d.resource == "output" || d.resource.starts_with("FSR3UPSCALER_InternalUpscaled"))
         {
             return Ok(
-                "SDK-P22/P39/P40: checked separately against the corrected HLSL with strict compilation",
+                "SDK-P22/P39–44: checked separately against the corrected HLSL with strict compilation",
             );
         }
         if d.stage == "fsr3upscaler_shading_change_pyramid" && d.resource == "FSR3UPSCALER_SpdMips"
@@ -748,14 +778,16 @@ fn strict_pass(directory: &Path, selected: FfxFsr3UpscalerPass) -> compare::Comp
             )
             .replace("atomicStore(&rw_spd_global_atomic[0], 0u);", "");
     }
-    // Only the accumulators diverge by design. Keep the original SDK as
-    // the reference for every other pass and the independent flash repro.
+    // Only the strict controls below use the corrections. Independent
+    // negative controls always run the original SDK.
     const CORRECTED: sp_fidelity_oracle::Effect = sp_fidelity_oracle::Effect {
-        name: "fsr3upscaler-sdk-p39-sdk-p40",
+        name: "fsr3upscaler-sdk-p39-sdk-p40-sdk-p41-sdk-p42-sdk-p43-sdk-p44-sdk-p45",
         ..FSR3UPSCALER
     };
     let reference = if selected == FfxFsr3UpscalerPass::Accumulate as u32
         || selected == FfxFsr3UpscalerPass::AccumulateSharpen as u32
+        || selected == FfxFsr3UpscalerPass::LumaInstability as u32
+        || selected == FfxFsr3UpscalerPass::PrepareInputs as u32
     {
         &CORRECTED
     } else {
@@ -1109,4 +1141,475 @@ fn original_subpixel_bar_flashes_without_motion() {
     eprintln!("original step {original}, WGSL step {corrected}");
     assert!(original > 1. / 8.);
     assert!(corrected < 1. / 8.);
+}
+
+/// Stationary Quality sampling, with no motion, masks, exposure changes or
+/// renderer inputs. Both implementations build independent histories.
+#[test]
+#[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
+fn stationary_filaments_and_affine_luma() {
+    let name = "fsr3upscaler-stationary";
+    let directory = gpu::case_directory(name);
+    let gpu = gpu::Gpu::new(true, None);
+    let render = (16, 12);
+    let display = (24, 18);
+    let mut application = Application::new(&gpu, render, display, false);
+    for input in &mut application.inputs {
+        match input.name {
+            "depth" => input.bytes = 0.025f32.to_le_bytes().repeat(16 * 12),
+            "motion-vectors" => input.bytes.fill(0),
+            _ => continue,
+        }
+        gpu::upload(&gpu.queue, &input.texture, &input.bytes);
+    }
+    let mut ops = Vec::new();
+    let mut updates = Vec::new();
+    // Two cycles of filaments, one of just background, then two of the ramp.
+    for tick in 0..90 {
+        let mut f = support::frame(0, RenderSize::Explicit(16, 12));
+        f.present |= support::EXPOSURE | support::SHARED;
+        f.motion_vector_scale = (-16., -12.);
+        f.camera_near = f32::MAX;
+        f.camera_far = 0.1;
+        f.frame_time_delta = 1000. / 60.;
+        f.reset = tick == 0 || tick == 54;
+        f.jitter = support::Jitter::Sequence(tick);
+        ops.push(Op::Dispatch(f));
+        let (dx, dy) = ffx_fsr3_upscaler_get_jitter_offset(tick, 18).unwrap();
+        let color = image(render, |i, j| {
+            let x = i as f32 + 0.5 - dx;
+            let y = j as f32 + 0.5 - dy;
+            let rgba = if tick < 36 {
+                let r = if (y - 6.75).abs() < 0.125 || (x - 10.5).abs() < 0.25 {
+                    256.
+                } else {
+                    1. / 64.
+                };
+                [r, r * 0.5, r * 0.125, 1.]
+            } else if tick < 54 {
+                [1. / 64., 1. / 128., 1. / 512., 1.]
+            } else {
+                let v = 0.0625 + x / 64.;
+                [v, v, v, 1.]
+            };
+            rgba.into_iter()
+                .flat_map(|v| half(v).to_le_bytes())
+                .collect()
+        });
+        updates.push(vec![("color", color)]);
+    }
+    let case = Case {
+        flags: FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE,
+        max_render: render,
+        display,
+        color: render,
+        ops,
+    };
+    dispatch_case(&gpu, &directory, name, false, &application, &case, &updates);
+    assert!(strict_pass(&directory, FfxFsr3UpscalerPass::LumaInstability).accepted());
+    let original = directory.join("original");
+    gpu::run_strict_sequence(&directory, &FSR3UPSCALER.shaders(), &original);
+    let mut original_departure = [0.; 18];
+    let mut original_width_error = [0.; 2];
+    for (reference, output) in [(true, original), (false, directory.join("wgpu"))] {
+        let mut hue = 0f64;
+        let mut min_channel = f64::INFINITY;
+        let mut width_error = [0f64; 2];
+        let mut departure = [0f64; 18];
+        for tick in 0..54 {
+            let bytes = fs::read(output.join(format!(
+                "frame-{tick}/fsr3upscaler_accumulate/output.mip-0.bin"
+            )))
+            .unwrap();
+            let mut width = [0f64; 2];
+            for (i, px) in bytes.chunks_exact(8).enumerate() {
+                let [r, g, b] =
+                    [0, 2, 4].map(|c| compare::half(u16::from_le_bytes([px[c], px[c + 1]])));
+                assert!(r.is_finite() && g.is_finite() && b.is_finite());
+                if tick >= 36 {
+                    departure[tick - 36] = departure[tick - 36].max((r - 1. / 64.).abs());
+                    continue;
+                }
+                hue = hue.max((g - r * 0.5).abs().max((b - r * 0.125).abs()) / (1. + r));
+                min_channel = min_channel.min(r.min(g).min(b));
+                let coverage = (r / (1. + r.max(g).max(b)) - 1. / 65.) / (256. / 257. - 1. / 65.);
+                if i < 24 {
+                    width[0] += coverage;
+                }
+                if i % 24 == 0 {
+                    width[1] += coverage;
+                }
+            }
+            if (18..36).contains(&tick) {
+                width_error[0] = width_error[0].max((width[0] - 0.75).abs());
+                width_error[1] = width_error[1].max((width[1] - 0.375).abs());
+            }
+        }
+        let mut luma = [0f64; 4];
+        for tick in 72..90 {
+            let dir = output.join(format!("frame-{tick}/fsr3upscaler_luma_instability"));
+            let history = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_str().unwrap().contains("LumaHistory"))
+                .unwrap();
+            let bytes = fs::read(history.path()).unwrap();
+            for (i, sample) in bytes.chunks_exact(2).enumerate() {
+                let age = i % 4;
+                let n = ((tick - age) % 18 + 1) as u32;
+                let first = 1. - n.reverse_bits() as f64 / 4294967296.;
+                let position = ((i / 4 % 16) as f64 + 0.5).clamp(first, first + 15.);
+                let expected = 0.0625 + position / 64.;
+                let actual = compare::half(u16::from_le_bytes(sample.try_into().unwrap()));
+                assert!(actual.is_finite());
+                luma[age] = luma[age].max((actual - expected).abs() / expected);
+            }
+        }
+        eprintln!(
+            "{} hue {hue}, minimum {min_channel}, width error {width_error:?}, departure {departure:?}, luma {luma:?}",
+            output.display()
+        );
+        if reference {
+            assert!(width_error[0] > 1.5 / 18. && luma[1] > 1. / 1024.);
+            original_departure = departure;
+            original_width_error = width_error;
+        } else {
+            assert!(hue <= 1. / 1024. && min_channel > 0.);
+            for ((error, original), width) in width_error
+                .into_iter()
+                .zip(original_width_error)
+                .zip([0.75, 0.375])
+            {
+                // AMD's error exceeds the width of an absent line, so also
+                // require improvement over complete disappearance.
+                assert!(error < original.min(width), "width {width}, error {error}");
+            }
+            assert!(
+                departure
+                    .iter()
+                    .zip(original_departure)
+                    .all(|(after, before)| *after < before)
+            );
+            assert!(luma.iter().all(|v| *v <= 1. / 1024.));
+        }
+    }
+}
+
+/// An invocation in the partial last workgroup must never project a
+/// padding depth back onto the last valid column.
+#[test]
+#[ignore = "needs Metal, clang++ and compiled FSR 3.1 shader variants"]
+fn padding_cannot_occlude_the_last_active_column() {
+    let name = "fsr3upscaler-padded-depth";
+    let directory = gpu::case_directory(name);
+    let gpu = gpu::Gpu::new(false, None);
+    let mut application = Application::new(&gpu, (16, 8), (16, 8), false);
+    for input in &mut application.inputs {
+        match input.name {
+            "depth" => {
+                input.bytes = image((16, 8), |x, _| {
+                    (if x < 9 { 0.25f32 } else { 0.9 }).to_le_bytes().to_vec()
+                })
+            }
+            "motion-vectors" => {
+                input.bytes = image((16, 8), |x, _| {
+                    [half(if x == 9 { 1. } else { 0. }), 0]
+                        .into_iter()
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                })
+            }
+            _ => continue,
+        }
+        gpu::upload(&gpu.queue, &input.texture, &input.bytes);
+    }
+    let mut f = support::frame(0, RenderSize::Explicit(9, 8));
+    f.present |= support::EXPOSURE | support::SHARED;
+    f.motion_vector_scale = (-1., -1.);
+    f.camera_near = f32::MAX;
+    f.camera_far = 0.1;
+    f.reset = true;
+    let case = Case {
+        flags: FFX_FSR3UPSCALER_ENABLE_DEPTH_INVERTED
+            | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE
+            | FFX_FSR3UPSCALER_ENABLE_DYNAMIC_RESOLUTION,
+        max_render: (16, 8),
+        display: (16, 8),
+        color: (16, 8),
+        ops: vec![Op::Dispatch(f)],
+    };
+    dispatch_case(
+        &gpu,
+        &directory,
+        name,
+        false,
+        &application,
+        &case,
+        &[vec![]],
+    );
+    gpu::replay(&directory, &FSR3UPSCALER);
+    assert!(strict_pass(&directory, FfxFsr3UpscalerPass::PrepareInputs).accepted());
+    for (source, expected) in [("metal-replay", 0.9f32), ("wgpu", 0.25)] {
+        let bytes = fs::read(directory.join(source).join(
+            "frame-0/fsr3upscaler_prepare_inputs/reconstructed-prev-nearest-depth.mip-0.bin",
+        ))
+        .unwrap();
+        for row in bytes.chunks_exact(16 * 4) {
+            assert_eq!(
+                f32::from_le_bytes(row[32..36].try_into().unwrap()),
+                expected,
+                "{source}"
+            );
+        }
+    }
+}
+
+/// A cardinal filter must recover the texel at its centre, including when the
+/// footprint extends outside the image. Probe both precision paths directly.
+#[test]
+#[ignore = "needs Metal and SHADER_F16"]
+fn history_preserves_pixel_centres_and_viewport_edges() {
+    let gpu = gpu::Gpu::new(true, None);
+    probe_history(&gpu, 0);
+    probe_history(
+        &gpu,
+        private::FSR3UPSCALER_SHADER_PERMUTATION_HDR_COLOR_INPUT,
+    );
+}
+
+fn probe_history(gpu: &gpu::Gpu, options: u32) {
+    let device = &gpu.device;
+    let blob = ffx_get_permutation_blob_by_index(
+        FfxEffect::Fsr3Upscaler,
+        FfxFsr3UpscalerPass::Accumulate as u32,
+        FFX_BIND_COMPUTE_SHADER_STAGE,
+        private::FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16 | options,
+    )
+    .unwrap();
+    let mut source = ffx_get_wgsl_source(&blob).unwrap();
+    source.push_str(
+        r#"
+@group(0) @binding(31) var<storage,read_write> results: array<vec4f>;
+// Native AA, static and fully accumulated, with zero jitter and no locks.
+fn resolve(position: vec2i, history: vec3f) -> vec4f {
+    var params: AccumulationPassCommonParams;
+    var data: AccumulationPassData;
+    params.iPxHrPos = position;
+    params.fAccumulation = 1.0;
+    params.fFarthestDepthInMeters = 4.0;
+    data.fHistoryWeight = 1.0;
+    data.fHistoryColor = RGBToYCoCg_f32x3(history);
+    ComputeUpsampledColorAndWeight(params, &data);
+    RectifyHistory(params, &data);
+    Accumulate_AccumulationPassCommonParams_AccumulationPassData(params, &data);
+    return vec4f(data.fHistoryColor, 1.0);
+}
+@compute @workgroup_size(8,8)
+fn probe(@builtin(global_invocation_id) id: vec3u) {
+    if (id.z == 18u) {
+        if (any(id.xy != vec2u(0))) { return; }
+        // A finite maximum half input must survive a nearly cardinal X
+        // phase followed by a half-pixel vertical interpolation.
+        let uv = vec2f(10.5 - 1.0/2048.0, 2.0) / vec2f(17, 8);
+        results[1280] = vec4f(HistorySample16(uv, vec2i(17, 8)));
+        results[1281] = HistoryWeights_f32(1.0 / 16384.0);
+        var params: AccumulationPassCommonParams;
+        var data: AccumulationPassData;
+        params.fReprojectedHrUv = vec2f(16.5 / 17.0, 0.5);
+        ReprojectHistoryColor(params, &data);
+        results[1282] = vec4f(YCoCgToRGB_f32x3(data.fHistoryColor), data.fLock);
+        results[1283] = resolve(vec2i(12, 5), vec3f(3.875, 1.75, 0.125));
+        results[1284] = resolve(vec2i(9, 5), vec3f(3.0));
+        results[1285] = resolve(vec2i(9, 5), vec3f(3.0, 3.001953125, 3.0));
+        let mid = HistorySinCos(0.7853981633974483f);
+        results[1286] = vec4f(mid, HistoryWeights_f32(0.5).yz);
+        return;
+    }
+    if (id.z >= 2u) {
+        let phase = (id.z - 2u) * 64u + id.y * 8u + id.x;
+        let t = f32(phase) / 1024.0;
+        results[256u + phase] = HistoryWeights_f32(t);
+        return;
+    }
+    let centre = vec2f(id.xy) + 0.5;
+    let edge = select(vec2f(0),vec2f(-0.25),id.xy == vec2u(0))
+             + select(vec2f(0),vec2f(0.25),id.xy == vec2u(7));
+    let uv = (centre + edge * f32(id.z)) / 8.0;
+    let i = id.z * 128u + id.y * 8u + id.x;
+    results[i] = HistorySample(uv, vec2i(8));
+    results[i + 64u] = vec4f(HistorySample16(uv, vec2i(8)));
+}
+"#,
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("probe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let ramp = (0..64)
+        .flat_map(|i| {
+            let x = (i % 8 + 1) as f32;
+            let y = (i / 8 + 1) as f32;
+            [x, y, x * x, y * y]
+        })
+        .collect::<Vec<_>>();
+    let history = texture(
+        device,
+        (17, 8),
+        wgpu::TextureFormat::Rgba16Float,
+        false,
+        gpu.resource_set(),
+    );
+    // Keep the original 8x8 ramp at the left. The right side contains
+    // the HDR impulse, mixed neighbourhood and a black padding column.
+    let pixels = image((17, 8), |x, y| {
+        let pixel = match (x, y) {
+            (0..=7, _) => {
+                let start = (y * 8 + x) as usize * 4;
+                <[f32; 4]>::try_from(&ramp[start..start + 4]).unwrap()
+            }
+            (10, 0..=3) => [65504.; 4],
+            (9, 5) => [4., 3., 2., 1.],
+            (8..=10, 4..=6) => [2., 2., 2., 1.],
+            (12, 5) => [4.03125, 0.03125, 0.03125, 1.],
+            (11..=13, 4..=6) => [1.53125; 4],
+            (15, _) => [0.5; 4],
+            _ => [0.; 4],
+        };
+        pixel
+            .into_iter()
+            .flat_map(|v| half(v).to_le_bytes())
+            .collect()
+    });
+    gpu::upload(&gpu.queue, &history, &pixels);
+    let constants = private::Fsr3UpscalerConstants {
+        render_size: [17, 8],
+        upscale_size: [17, 8],
+        previous_frame_upscale_size: [16, 8],
+        downscale_factor: [1.; 2],
+        delta_pre_exposure: 1.,
+        ..Default::default()
+    };
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (private::Fsr3UpscalerConstants::WORDS as u64 * 4).next_multiple_of(16),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue.write_buffer(
+        &uniform,
+        0,
+        &constants
+            .words()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let result = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 1287 * 16,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let view = history.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: sp_fidelity::shaders::FFX_WGSL_BINDING_OFFSET_CBV,
+                resource: uniform.as_entire_binding(),
+            },
+            // Texel (0,0) of the ramp supplies unit exposure.
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 31,
+                resource: result.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 19);
+    }
+    use sp_fidelity_wgpu::readback::Readback;
+    let readback = Readback::buffer(device, &mut encoder, &result);
+    gpu.queue.submit([encoder.finish()]);
+    let bytes = Readback::read_all(device, vec![readback]).remove(0);
+    let (centres, rest) = bytes.split_at(256 * 16);
+    let (weights, extra) = rest.split_at(1024 * 16);
+    let extra = extra
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    eprintln!(
+        "options {options}: impulse, small angle, viewport, mixed colour, boundary pair, midpoint: {extra:?}"
+    );
+    assert!(extra[..4].iter().all(|v| *v == 65504.));
+    assert!(extra[4..8].iter().all(|v| v.is_finite()) && extra[5] > 0.99999);
+    assert_eq!(extra[8..12], [0.5; 4]);
+    assert!(
+        extra[14].is_finite() && extra[14] >= 0.03125,
+        "blue below both the current and historical minimum"
+    );
+    // Every current blue is 2 and both history blues are 3. A one-ULP
+    // green perturbation must not switch blue clipping on or off.
+    let (a, b) = (extra[18], extra[22]);
+    assert!((2.0..=3.0).contains(&a) && (2.0..=3.0).contains(&b));
+    assert!((a - b).abs() <= 1.0 / 512.0, "blue jumped from {a} to {b}");
+    // At pi/4 both components are 1/sqrt(2), and the two middle
+    // Lanczos taps are equally distant from the sample.
+    let ulp = f32::EPSILON * 0.5;
+    for component in &extra[24..26] {
+        assert!((*component - std::f32::consts::FRAC_1_SQRT_2).abs() <= ulp);
+    }
+    assert!((extra[24] - extra[25]).abs() <= ulp);
+    assert!((extra[26] - extra[27]).abs() <= ulp);
+    for (i, (word, expected)) in centres.chunks_exact(4).zip(ramp.iter().cycle()).enumerate() {
+        let value = f32::from_le_bytes(word.try_into().unwrap());
+        assert!(
+            (value - expected).abs() <= expected / 4096.,
+            "sample {} channel {}: {value} vs {expected}",
+            i / 4,
+            i % 4
+        );
+    }
+    // Original HLSL's product of sincs in double precision. A sign,
+    // reflection or phase error can still pass every cardinal sample.
+    let sinc = |x: f64| if x == 0. { 1. } else { x.sin() / x };
+    for (i, word) in weights.chunks_exact(4).enumerate() {
+        let phase = i / 4;
+        let d = i as i32 % 4 - 1;
+        let x = std::f64::consts::PI * (f64::from(d) - phase as f64 / 1024.);
+        let expected = sinc(x) * sinc(0.5 * x);
+        let actual = f32::from_le_bytes(word.try_into().unwrap()) as f64;
+        let tolerance = f32::EPSILON as f64 * 4.;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "phase {phase}, tap {d}: {actual} vs {expected}"
+        );
+    }
 }

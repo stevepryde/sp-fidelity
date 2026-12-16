@@ -74,14 +74,6 @@ fn ComputeMaxKernelWeight(params: AccumulationPassCommonParams, data: ptr<functi
     return min(FfxFloat32(1.99f), fKernelSizeBias);
 }
 
-fn LoadPreparedColor(iSamplePos: FfxInt32x2) -> FfxFloat32x3
-{
-    var fRgb: FfxFloat32x3 = max(FfxFloat32x3(0, 0, 0), LoadInputColor(FfxUInt32x2(iSamplePos))) * Exposure();
-    var fPreparedYCoCg: FfxFloat32x3 = RGBToYCoCg_f32x3(fRgb);
-
-    return fPreparedYCoCg;
-}
-
 // Xbox paired ISA optimizations have no WGSL target; portable SDK path below.
 fn ComputeUpsampledColorAndWeight(params: AccumulationPassCommonParams, data: ptr<function, AccumulationPassData>)
 {
@@ -109,15 +101,20 @@ fn ComputeUpsampledColorAndWeight(params: AccumulationPassCommonParams, data: pt
     var fSamples: array<FfxFloat32x3, 9> ;
     var iSampleIndex: FfxInt32 = 0;
 
-    
+    FFX_UNROLL
     for (var row: FfxInt32 = 0; row < 3; row++) {
-        
+        FFX_UNROLL
         for (var col: FfxInt32 = 0; col < 3; col++) {
             var iSampleColRow: FfxInt32x2 = FfxInt32x2(select(col, (3 - col), bFlipCol), select(row, (3 - row), bFlipRow));
             var iSrcSamplePos: FfxInt32x2 = FfxInt32x2(iSrcInputPos) + offsetTL + iSampleColRow;
             var iSampleCoord: FfxInt32x2 = ClampLoad_i32x2_i32x2_i32x2(iSrcSamplePos, FfxInt32x2(0, 0), FfxInt32x2(RenderSize()));
 
-            fSamples[iSampleIndex] = LoadPreparedColor(iSampleCoord);
+            // Bound rectification by the observed linear channels before
+            // the YCoCg transform or initial-frame tonemapping.
+            let rgb = max(FfxFloat32x3(0), textureLoad(r_input_color_jittered, iSampleCoord, 0).rgb) * Exposure();
+            (*data).rgbMin = select(min((*data).rgbMin, rgb), rgb, iSampleIndex == 0);
+            (*data).rgbMax = select(max((*data).rgbMax, rgb), rgb, iSampleIndex == 0);
+            fSamples[iSampleIndex] = RGBToYCoCg_f32x3(rgb);
 
             iSampleIndex++;
         }
@@ -126,6 +123,7 @@ fn ComputeUpsampledColorAndWeight(params: AccumulationPassCommonParams, data: pt
 #if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
     if (bIsInitialSample)
     {
+        FFX_UNROLL
         for (iSampleIndex = 0; iSampleIndex < 9; iSampleIndex++)
         {
             //YCoCg -> RGB -> Tonemap_f32x3 -> YCoCg (Use RGB tonemapper to avoid color desaturation)
@@ -150,10 +148,10 @@ fn ComputeUpsampledColorAndWeight(params: AccumulationPassCommonParams, data: pt
 
     iSampleIndex = 0;
 
-    
+    FFX_UNROLL
     for (var row: FfxInt32 = 0; row < 3; row++)
     {
-        
+        FFX_UNROLL
         for (var col: FfxInt32 = 0; col < 3; col++)
         {
             var sampleColRow: FfxInt32x2 = FfxInt32x2(select(col, (3 - col), bFlipCol), select(row, (3 - row), bFlipRow));

@@ -45,8 +45,6 @@ const fAccumulationMaxOnMotion: FfxFloat32 = 3.0f * fUpsampleLanczosWeightScale;
 
 #define SHADING_CHANGE_SET_SIZE 5
 const iShadingChangeMipStart: FfxInt32 = 0;
-const fShadingChangeSamplePow: FfxFloat32 = 1.0f / 1.0f;
-
 
 const fLockThreshold: FfxFloat32 = 1.0f;
 const fLockMax: FfxFloat32 = 2.0f;
@@ -112,6 +110,8 @@ struct RectificationBox
 struct AccumulationPassData
 {
     clippingBox: RectificationBox,
+    rgbMin: FfxFloat32x3,
+    rgbMax: FfxFloat32x3,
     fUpsampledColor: FfxFloat32x3,
     fUpsampledWeight: FfxFloat32,
     fHistoryColor: FfxFloat32x3,

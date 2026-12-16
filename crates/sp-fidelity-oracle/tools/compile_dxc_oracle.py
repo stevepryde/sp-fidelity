@@ -165,6 +165,86 @@ CORRECTIONS = {
                      '        const FfxFloat32 contrast = 1.0f - MinDividedByMax(data.clippingBox.aabbMin.x, data.clippingBox.aabbMax.x, 1.0f);\n'
                      '        const FfxFloat32 keep = max(fHistoryContribution, confidence * contrast * (1.0f - current));\n'
                      '        data.fHistoryColor = ffxLerp(fFinalClampedHistoryColor, data.fHistoryColor, ffxSaturate(keep));')],
+        'SDK-P41': [
+            ('fsr3upscaler/ffx_fsr3upscaler_reproject.h',
+             'HistorySample16(params.fReprojectedHrUv, UpscaleSize())',
+             'FFX_MIN16_F4(HistorySample(params.fReprojectedHrUv, PreviousFrameUpscaleSize()))')
+        ] + [
+            ('fsr3upscaler/ffx_fsr3upscaler_sample.h',
+             f'ffxMax(1, ffxMin(result.{axis}, iTextureSize.{axis} - 2))',
+             f'ffxMax(0, ffxMin(result.{axis}, iTextureSize.{axis} - 1))')
+            for axis in 'xy'
+        ] + [
+            ('fsr3upscaler/ffx_fsr3upscaler_sample.h', declaration,
+             'fPxSample = clamp(fPxSample, 0.0f, FfxFloat32x2(iTextureSize - 1)); ' + declaration)
+            for declaration in ('FfxFloat32x2 fPxFrac = ffxFract(fPxSample);',
+                                'FFX_MIN16_F2 fPxFrac = FFX_MIN16_F2(ffxFract(fPxSample));')
+        ],
+        'SDK-P42': [('fsr3upscaler/ffx_fsr3upscaler_luma_instability.h',
+                     'fUvPrevFrameJittered + fDilatedMotionVector', 'fUv + fDilatedMotionVector')],
+        'SDK-P43': [('fsr3upscaler/ffx_fsr3upscaler_accumulate.h',
+                     'data.clippingBox.boxVec * FfxFloat32x3(1.7f, 1.0f, 1.0f) * fBoxScale',
+                     'data.clippingBox.boxVec * fBoxScale'),
+                    ('fsr3upscaler/ffx_fsr3upscaler_common.h', 'RectificationBox    clippingBox;',
+                     'RectificationBox clippingBox; FfxFloat32x3 rgbMin, rgbMax;'),
+                    ('fsr3upscaler/ffx_fsr3upscaler_upsample.h',
+                     'fSamples[iSampleIndex] = LoadPreparedColor(iSampleCoord);',
+                     '''const float3 rgb = max(0.0f, LoadInputColor(iSampleCoord)) * Exposure();
+            data.rgbMin = iSampleIndex == 0 ? rgb : min(data.rgbMin, rgb);
+            data.rgbMax = iSampleIndex == 0 ? rgb : max(data.rgbMax, rgb);
+            fSamples[iSampleIndex] = RGBToYCoCg(rgb);'''),
+                    ('fsr3upscaler/ffx_fsr3upscaler_accumulate.h',
+                     '''const FfxFloat32x3 fClampedScaledBoxVec     = ffxMax(fScaledBoxVec, FfxFloat32x3(1.193e-7f, 1.193e-7f, 1.193e-7f));
+    const FfxFloat32x3 fTransformedHistoryColor = (data.fHistoryColor - data.clippingBox.boxCenter) / fClampedScaledBoxVec;
+
+    if (any(abs(fTransformedHistoryColor) > 1.f)) {
+        const FfxFloat32x3 fClampedHistoryColor = clamp(fTransformedHistoryColor, -1.f, 1.f);
+        const FfxFloat32x3 fFinalClampedHistoryColor = (fClampedHistoryColor * fScaledBoxVec) + data.clippingBox.boxCenter;''',
+                     '''const float3 center = data.clippingBox.boxCenter;
+    const float3 clipped = clamp(data.fHistoryColor, center - fScaledBoxVec, center + fScaledBoxVec);
+    const float3 rgb = YCoCgToRGB(clipped);
+    const float3 bounded = clamp(rgb, data.rgbMin, data.rgbMax);
+    if (any(clipped != data.fHistoryColor) || any(bounded != rgb)) {
+        const float3 fFinalClampedHistoryColor = RGBToYCoCg(bounded);''')],
+        # Strict arithmetic control. The independent fractional-phase probe
+        # checks these weights against the original product of two sincs.
+        # Preserve the angle square through DXC, which otherwise folds
+        # (pi/2)^2 into t^2 and the final Taylor coefficients.
+        'SDK-P44': [
+            ('fsr3upscaler/ffx_fsr3upscaler_sample.h', 'FfxFloat32x4 Lanczos2(FfxFloat32x4 fColor0',
+             """FfxFloat32x4 ReferenceWeights(float fraction) {
+    float t = min(fraction, 1.0f - fraction);
+    float angle = 1.5707963267948966f * t;
+    precise float a2 = angle * angle;
+    precise float s = angle * (1.0f + a2 * (-1.0f / 6.0f + a2 * (1.0f / 120.0f + a2 * (-1.0f / 5040.0f + a2 * (1.0f / 362880.0f)))));
+    precise float c = 1.0f + a2 * (-0.5f + a2 * (1.0f / 24.0f + a2 * (-1.0f / 720.0f + a2 * (1.0f / 40320.0f))));
+    float4 d = float4(1.0f + t, t, 1.0f - t, 2.0f - t);
+    float4 w = float4(-c, s, c, -s) * (0.4052847345693511f * s * c) / max(d * d, FSR3UPSCALER_FP32_MIN);
+    if (t < FSR3UPSCALER_EPSILON) w.y = 1.0f;
+    return fraction > 0.5f ? w.wzyx : w;
+}
+FfxFloat32x4 Lanczos2(FfxFloat32x4 fColor0"""),
+        ] + [
+            ('fsr3upscaler/ffx_fsr3upscaler_sample.h',
+             f'FfxFloat32 fWeight3 = {kernel}(+2.f - t);\n'
+             '    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);',
+             f'FfxFloat32 fWeight3 = {kernel}(+2.f - t);\n'
+             '''    float4 w = float4(fWeight0, fWeight1, fWeight2, fWeight3);
+    float sum = w.x + w.y + w.z + w.w;
+    if (sum <= 0.0f) return t > 0.5f ? fColor2 : fColor1;
+    w /= sum;
+    return w.x * fColor0 + w.y * fColor1 + w.z * fColor2 + w.w * fColor3;''')
+            for kernel in ('Lanczos2', 'Lanczos2_UseLUT', 'Lanczos2ApproxNoClamp')
+        ] + [
+            ('fsr3upscaler/ffx_fsr3upscaler_sample.h',
+             f'FfxFloat32 fWeight{i} = Lanczos2({x} - t);',
+             f'FfxFloat32 fWeight{i} = ReferenceWeights(t)[{i}];')
+            for i, x in enumerate(('-1.f', '-0.f', '+1.f', '+2.f'))
+        ],
+        'SDK-P45': [('fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h',
+                     'const DepthExtents depthExtents = FindDepthExtents(iPxPos);',
+                     'if (!IsOnScreen(iPxPos, RenderSize())) return;\n'
+                     '    const DepthExtents depthExtents = FindDepthExtents(iPxPos);')],
     },
     'fsr2': {
         # Off-screen taps carry no rectification-box weight, as in
